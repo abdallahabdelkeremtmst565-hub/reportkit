@@ -5,7 +5,7 @@ Zero third-party dependencies (Python 3.9+). Ideas credited in NOTICE.md."""
 import base64, calendar, csv, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -360,7 +360,8 @@ def findings(a):
             for v in c["vals"]: top[v] = top.get(v, 0) + 1
             k, v = max(top.items(), key=lambda kv: kv[1])
             if v / len(c["vals"]) > .4: f.append(("info", f"{k} makes up {v / len(c['vals']):.0%} of {c['name']}."))
-    nums = [c for c in a["cols"] if c["kind"] == "number"][:20]; best = []   # correlations: first 20 numeric columns only
+    allnums = [c for c in a["cols"] if c["kind"] == "number"]; nums = allnums[:20]; best = []   # correlations: first 20 numeric columns only
+    if len(allnums) > 20: f.append(("info", f"{len(allnums)} number columns found; correlations were checked across the first 20 only."))
     for i, x in enumerate(nums):
         for y in nums[i + 1:]:
             r = pearson(x["raw"], y["raw"])
