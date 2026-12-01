@@ -73,7 +73,8 @@ class T(unittest.TestCase):
         import time
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED); W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
         runs = "<w:r><w:t>a</w:t></w:r>" * 400_000   # many tiny text runs: must stay linear, not O(n^2)
-        z.writestr("word/document.xml", f"<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>h</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p>{runs}</w:p></w:tc></w:tr></w:tbl></w:body></w:document>"); z.close()
+        zi = zipfile.ZipInfo("word/document.xml"); zi.compress_type = zipfile.ZIP_STORED   # stored, so the zip-ratio guard does not eat the fixture
+        z.writestr(zi, f"<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>h</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p>{runs}</w:p></w:tc></w:tr></w:tbl></w:body></w:document>"); z.close()
         t0 = time.time(); r.convert("runs.docx", b.getvalue()); self.assertLess(time.time() - t0, 2)
     def test_docx_nested_table_then_more_cells(self):
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w"); W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
@@ -91,8 +92,58 @@ class T(unittest.TestCase):
         runs = "<t>a</t>" * 400_000
         z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
         z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
-        z.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is>' + runs + '</is></c></row></sheetData></worksheet>')
+        zi = zipfile.ZipInfo("xl/worksheets/sheet1.xml"); zi.compress_type = zipfile.ZIP_STORED
+        z.writestr(zi, '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is>' + runs + '</is></c></row></sheetData></worksheet>')
         z.close(); t0 = time.time(); r.convert("fast.xlsx", b.getvalue()); self.assertLess(time.time() - t0, 2)
+    def test_zip_ratio_bomb_rejected(self):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED); z.writestr("word/document.xml", "a" * (3 * 1024 * 1024)); z.close()
+        with self.assertRaises(ValueError): r.convert("b.docx", b.getvalue())   # 3 MB from a few KB: over the 100:1 ratio cap
+    def test_decimal_comma_numbers(self):
+        a = r.analyse([["price"], ["1,25"], ["2,50"]], "t")
+        self.assertEqual(a["cols"][0]["kind"], "number")
+        self.assertEqual(a["cols"][0]["vals"], [1.25, 2.5])   # not 125 and 250
+        self.assertTrue(any("decimal comma" in n for n in a["notes"]))
+    def test_fmt_precision(self):
+        self.assertEqual(r.fmt(0.123456), "0.123456")   # not 0.1235
+        self.assertEqual(r.fmt(-0.0000001), "-1.00e-07")   # never "-0" for a nonzero value
+        self.assertEqual(r.fmt(0.00001234), "0.000012")
+        self.assertEqual(r.fmt(1234.567), "1,234.567")
+    def test_docx_clip_is_noted(self):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED); W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        big = "x" * 6000
+        z.writestr("word/document.xml", f"<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>h</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>{big}</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>")
+        z.close()
+        self.assertIn("shortened", r.convert("c.docx", b.getvalue())["table_1"].note)
+    def test_xlsx_clip_is_noted(self):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_STORED)
+        big = "y" * 6000
+        z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>' + big + '</t></is></c></row></sheetData></worksheet>')
+        z.close()
+        self.assertIn("shortened", r.convert("c.xlsx", b.getvalue())["S"].note)
+    def test_json_clip_is_noted(self):
+        import json as J
+        self.assertIn("shortened", r.convert("c.json", J.dumps([{"a": "z" * 6000}]).encode())["data"].note)
+    def test_pdf_timeout_is_disclosed(self):
+        import subprocess, threading
+        class FakePipe:
+            def write(self, b): pass
+            def close(self): pass
+        class FakeP:
+            def __init__(self, *a, **k): self.stdin = FakePipe(); self.stdout = self; self.returncode = -9
+            def read(self, n=-1): return b"partial text"
+            def kill(self): pass
+            def wait(self): return -9
+        class FireNow:
+            def __init__(s, sec, fn): s.fn = fn
+            def start(s): s.fn()
+            def cancel(s): pass
+        oldp, oldt = subprocess.Popen, threading.Timer
+        subprocess.Popen, threading.Timer = FakeP, FireNow
+        try: out = r.tables_from_pdf(b"%PDF-1.4 fake")
+        finally: subprocess.Popen, threading.Timer = oldp, oldt
+        self.assertIn("partial", out["text"].note)
     def test_dtd_rejected(self):
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w"); z.writestr("word/document.xml", '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><x>&a;</x>'); z.close()
         with self.assertRaises(ValueError): r.convert("x.docx", b.getvalue())
@@ -251,7 +302,8 @@ class Release(unittest.TestCase):
         self.assertEqual(a["cols"][0]["vals"], ["2026-01-01", "2026-02-01"])
     def test_xlsx_huge_format_code_is_fast(self):
         import time as _t
-        evil = "[" * 1_000_000 + "m"   # quadratic-regex bait: 1 MB of brackets, no closing one
+        import random
+        evil = "".join(random.Random(7).choice("[[[abcdefgh") for _ in range(1_000_000))   # quadratic-regex bait: 1 MB of brackets, no closing one, incompressible
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
         z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
         z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
@@ -270,4 +322,77 @@ class Release(unittest.TestCase):
         res = subprocess.run([sys.executable, "reportkit.py", "--version"], capture_output=True, text=True)
         self.assertEqual(res.stdout.strip(), "reportkit " + r.__version__)
         a = r.analyse(grid("a,b\n1,2\n3,4\n"), "t"); self.assertIn("ReportKit " + r.__version__, r.render(a, "t"))
+class DecimalCommaLocaleTests(unittest.TestCase):
+    def test_decimal_comma_column(self):
+        a = r.analyse(grid("rate;value\na;1,25\nb;1234,56\nc;0,001\n"), "de")
+        self.assertEqual(a["cols"][1]["kind"], "number")
+        self.assertEqual(a["cols"][1]["vals"], [1.25, 1234.56, 0.001])
+        self.assertTrue(any("decimal comma" in n for n in a["notes"]))
+    def test_single_column_decimal_comma_csv(self):
+        a = r.analyse(grid("rate\n0,001\n0,002\n0,010\n"), "r")
+        self.assertEqual(a["cols"][0]["kind"], "number")
+        self.assertEqual(a["cols"][0]["vals"], [0.001, 0.002, 0.01])
+        self.assertTrue(any("decimal comma" in n for n in a["notes"]))
+        out = r.render(a, "r"); self.assertNotIn("Min <b>0</b>", out)
+    def test_ambiguous_value_follows_the_column(self):
+        a = r.analyse(grid("a;x\n1;0,001\n2;1,25\n"), "t")
+        self.assertEqual(a["cols"][1]["vals"], [0.001, 1.25])
+    def test_extra_cells_warned_and_dropped(self):
+        a = r.analyse(grid("a\n1\n2,99\n"), "x")
+        self.assertTrue(any("more cells than the header" in n for n in a["notes"]))
+        self.assertEqual(a["cols"][0]["vals"], [1, 2])
+class HugeValueTests(unittest.TestCase):
+    def test_huge_column_does_not_crash(self):
+        a = r.analyse(grid("a\n9e307\n9e307\n"), "t")
+        out = r.render(a, "t"); md = r.to_markdown(a, "t")
+        self.assertEqual(r.numstats(a["cols"][0])["mean"], 9e307)
+        self.assertIn("9e+307", out)
+        self.assertTrue(any("cannot be held in a float" in n for n in a["notes"]))
+    def test_mixed_sign_huge_std_is_inf_not_crash(self):
+        a = r.analyse(grid("a\n9e307\n-9e307\n"), "t")
+        self.assertEqual(r.numstats(a["cols"][0])["std"], float("inf"))
+        self.assertIn("inf", r.render(a, "t"))
+    def test_trend_with_overflowing_totals_builds(self):
+        body = "date,x\n2026-01-01,9e307\n2026-02-01,9e307\n2026-03-01,9e307\n2026-01-15,1\n2026-02-15,2\n2026-03-15,3\n"
+        out = r.render(r.analyse(grid(body), "t"), "t")
+        self.assertNotIn('cy="nan"', out); self.assertNotIn('y1="nan"', out)
+    def test_fmt_nonfinite_and_huge(self):
+        self.assertEqual(r.fmt(float("inf")), "inf"); self.assertEqual(r.fmt(float("-inf")), "-inf")
+        self.assertEqual(r.fmt(9e307), "9e+307")
+        self.assertEqual(r.fmt(1234.567), "1,234.567")   # normal formatting unchanged
+    def test_cli_huge_column_writes_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "h.csv"); open(p, "w").write("a\n9e307\n9e307\n")
+            res = subprocess.run([sys.executable, "reportkit.py", p], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("9e+307", open(os.path.join(d, "h_report.html")).read())
+class DisclosureTests(unittest.TestCase):
+    def test_hostile_content_is_escaped_and_present(self):
+        a = r.analyse(grid('name,v\n"<script>alert(1)</script>",1\n"<b onclick=evil()>x</b>",2\n'), "<b>evil</b>.csv")
+        out = r.render(a, "<script>alert(2)</script>")
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", out)   # the content survives, escaped
+        self.assertNotIn("<script>alert", out); self.assertNotIn("<b onclick", out)   # the brackets are escaped, so it is text, never markup
+        md = r.to_markdown(a, "<script>alert(2)</script>")
+        self.assertIn("\\<script\\>", md)   # markdown escapes the angle brackets
+    def test_hostile_column_and_sheet_names(self):
+        a = r.analyse(grid('<img src=x onerror=alert(1)>,v\n1,2\n3,4\n'), "t")
+        out = r.render(a, "t")
+        self.assertNotIn("<img src=x", out); self.assertIn("img_src_x_onerror_alert_1", out)   # names are sanitized to plain words
+    def test_column_cap_is_disclosed(self):
+        header = ",".join(f"c{i}" for i in range(305)); row = ",".join("1" for _ in range(305))
+        a = r.analyse(grid(header + "\n" + row + "\n"), "t")
+        self.assertTrue(any("300" in n for n in a["notes"]))
+        out = r.render(a, "t"); self.assertIn("300", out)
+    def test_readme_ci_versions_match_the_workflow(self):
+        import re as _re
+        here = os.path.dirname(os.path.abspath(__file__))
+        rd = open(os.path.join(here, "README.md"), encoding="utf-8").read()
+        ci = open(os.path.join(here, ".github", "workflows", "ci.yml"), encoding="utf-8").read()
+        versions = sorted(set(_re.findall(r"3\.1[0-9]", ci)))
+        for v in versions: self.assertIn(v, rd)
+    def test_tiny_values_display(self):
+        self.assertEqual(r.fmt(0.0000123), "0.000012")
+        self.assertNotEqual(r.fmt(0.0000123), "0")
+        a = r.analyse(grid("x\n0.0000123\n0.0000456\n"), "t")
+        self.assertEqual(a["cols"][0]["vals"], [0.0000123, 0.0000456])   # values keep full precision
 if __name__ == "__main__": unittest.main()
