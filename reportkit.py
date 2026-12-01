@@ -5,7 +5,7 @@ Zero third-party dependencies (Python 3.9+). Ideas credited in NOTICE.md."""
 import base64, calendar, csv, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.3"
+__version__ = "0.3.6"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -115,28 +115,75 @@ def _col_index(ref):
     return idx - 1
 
 def _shared_strings(z):
-    out = []; st = {"in_t": False, "cur": []}
+    out = []; st = {"in_t": False, "cur": [], "clen": 0}
     def start(n, a):
         if n == "t": st["in_t"] = True
-        elif n == "si": st["cur"] = []
+        elif n == "si": st["cur"], st["clen"] = [], 0
     def end(n):
         if n == "t": st["in_t"] = False
         elif n == "si":
             out.append("".join(st["cur"])[:5000])
             if len(out) > MAX_SHARED: raise ValueError("too many shared strings")
     def chars(d):
-        if st["in_t"] and sum(map(len, st["cur"])) < 5000: st["cur"].append(d)
+        if st["in_t"] and st["clen"] < 5000: st["cur"].append(d); st["clen"] += len(d)
     stream_xml(z, "xl/sharedStrings.xml", start, end, chars)
     return out
 
-def _sheet_grid(z, path, ss):
-    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "buf": None, "tag": None, "seen": 0, "width": 0}
+XL_DATE_FMTS = set(range(14, 23)) | set(range(27, 37)) | {45, 46, 47} | set(range(50, 59))   # built-in date/time number formats
+def _date_style_ids(z):
+    """Style indexes whose number format is a date or time, so serial numbers can become ISO dates."""
+    if "xl/styles.xml" not in z.namelist(): return set()
+    M = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    root = safe_xml(_read_part(z, "xl/styles.xml", 5_000_000))
+    custom = {}
+    nf = root.find(M + "numFmts")
+    if nf is not None:
+        for x in nf.iter(M + "numFmt"):
+            try: custom[int(x.get("numFmtId"))] = x.get("formatCode", "")
+            except (TypeError, ValueError): pass
+    cache = {}
+    def is_date(i):
+        if i in cache: return cache[i]
+        r = False
+        if i in XL_DATE_FMTS: r = True
+        else:
+            code = (custom.get(i) or "")[:255].lower()   # Excel caps format codes at 255 chars: regexes below stay trivial
+            if code:
+                code = re.sub(r'"[^"]*"|\\.', "", code)         # quoted literals and escaped chars
+                code = re.sub(r"\[[^\[\]]*\]", "", code)      # [Red], [$-409], [h] sections (linear: stops at the next "[")
+                r = bool(re.search(r"[yd]", code) or re.search(r"(^|[^a-z])m{1,5}([^a-z]|$)", code))
+        cache[i] = r
+        return r
+    out = set(); cx = root.find(M + "cellXfs")
+    if cx is not None:
+        xfs = list(cx.iter(M + "xf"))
+        used = set()   # only formats an xf actually references are ever evaluated
+        for xf in xfs:
+            try: used.add(int(xf.get("numFmtId", "0")))
+            except (TypeError, ValueError): pass
+        for idx, xf in enumerate(xfs):
+            try:
+                n = int(xf.get("numFmtId", "0"))
+                if n in used and is_date(n): out.add(idx)
+            except (TypeError, ValueError): pass
+    return out
+
+def _xl_serial(v):
+    """An Excel day serial becomes an ISO date (with time when it has a fraction); anything else is unchanged."""
+    try: x = float(v)
+    except ValueError: return v
+    if not (0 < x < 2958466): return v   # 2958465 = 9999-12-31
+    d = datetime.datetime(1899, 12, 30) + datetime.timedelta(days=x)
+    return d.date().isoformat() if x == int(x) else d.strftime("%Y-%m-%d %H:%M")
+
+def _sheet_grid(z, path, ss, date_styles=frozenset()):
+    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "s": None, "buf": None, "blen": 0, "tag": None, "seen": 0, "width": 0}
     def start(n, a):
         if n == "row": st["cells"] = {}
-        elif n == "c": st["ref"], st["t"], st["buf"] = a.get("r"), a.get("t"), None
-        elif n in ("v", "t") and st["cells"] is not None: st["tag"] = n; st["buf"] = (st["buf"] or []) if n == "t" else []
+        elif n == "c": st["ref"], st["t"], st["s"], st["buf"], st["blen"] = a.get("r"), a.get("t"), a.get("s"), None, 0
+        elif n in ("v", "t") and st["cells"] is not None: st["tag"] = n; st["buf"] = (st["buf"] or []) if n == "t" else []; st["blen"] = st["blen"] if n == "t" else 0
     def chars(d):
-        if st["tag"] and st["buf"] is not None and sum(map(len, st["buf"])) < 5000: st["buf"].append(d)
+        if st["tag"] and st["buf"] is not None and st["blen"] < 5000: st["buf"].append(d); st["blen"] += len(d)
     def end(n):
         if n in ("v", "t"): st["tag"] = None if n == "v" else st["tag"]
         if n == "c" and st["cells"] is not None and st["buf"] is not None:
@@ -146,6 +193,10 @@ def _sheet_grid(z, path, ss):
                 if st["t"] == "s":
                     try: val = ss[int(val)]
                     except (ValueError, IndexError): val = ""
+                elif st["t"] in (None, "n") and val and st["s"] is not None:
+                    try:
+                        if int(st["s"]) in date_styles: val = _xl_serial(val)
+                    except ValueError: pass
                 if val != "": st["cells"][i] = val
         elif n == "row" and st["cells"]:
             st["seen"] += 1; width = max(st["cells"]) + 1; st["width"] = max(st["width"], width)
@@ -159,6 +210,7 @@ def _sheet_grid(z, path, ss):
 def tables_from_xlsx(data):
     z = safe_zip(data); out = {}
     ss = _shared_strings(z) if "xl/sharedStrings.xml" in z.namelist() else []
+    ds = _date_style_ids(z)
     wb = safe_xml(_read_part(z, "xl/workbook.xml", 5_000_000))
     rel = {r.get("Id"): r.get("Target") for r in safe_xml(_read_part(z, "xl/_rels/workbook.xml.rels", 5_000_000))}
     rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
@@ -167,28 +219,62 @@ def tables_from_xlsx(data):
         if n_sheet >= MAX_SHEETS: skipped += 1; continue
         target = (rel.get(sh.get(rid)) or "").lstrip("/")
         if not target: continue
-        out[sh.get("name") or f"sheet{n_sheet + 1}"] = _sheet_grid(z, target if target.startswith("xl/") else "xl/" + target, ss)
+        out[sh.get("name") or f"sheet{n_sheet + 1}"] = _sheet_grid(z, target if target.startswith("xl/") else "xl/" + target, ss, ds)
     if skipped and out: g = next(iter(out.values())); g.note = (g.note + f" {skipped} more sheet(s) were not read (limit {MAX_SHEETS}).").strip()
     return out
 
 def tables_from_docx(data):
-    z = safe_zip(data)
-    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    root = safe_xml(_read_part(z, "word/document.xml")); out = {}
-    skipped = 0
-    for i, tbl in enumerate(root.iter(W + "tbl"), 1):
-        if i > MAX_SHEETS: skipped += 1; continue
-        grid = capped([["".join(t.text or "" for t in tc.iter(W + "t")) for tc in tr.iter(W + "tc")] for tr in tbl.iter(W + "tr")])
-        if grid: out[f"table_{i}"] = grid
-    paras = ["".join(t.text or "" for t in p.iter(W + "t")) for p in root.iter(W + "p")]
-    out["text"] = capped([["line", "text"]] + [[str(i), p[:MAX_CELL_CHARS]] for i, p in enumerate(paras, 1) if p.strip()], extra=(f"{skipped} more table(s) were not read (limit {MAX_SHEETS})." if skipped else ""))
+    """Streamed (no document tree in memory), with the same row/cell caps as the other loaders."""
+    z = safe_zip(data); out = {}
+    st = {"depth": 0, "ntbl": 0, "tbl": None, "row": None, "cell": None, "width": 0, "seen": 0, "paras": [], "pseen": 0, "pbuf": None}
+    def start(n, a):
+        if n == "tbl":
+            st["depth"] += 1
+            if st["depth"] == 1:
+                st["ntbl"] += 1
+                if st["ntbl"] <= MAX_SHEETS: st["tbl"], st["width"], st["seen"] = Grid(), 0, 0
+        elif st["depth"] == 1 and st["tbl"] is not None:
+            if n == "tr": st["row"] = []
+            elif n == "tc": st["cell"], st["clen"] = [], 0
+        elif not st["depth"] and n == "p": st["pbuf"], st["plen"] = [], 0
+    def chars(d):
+        if st["cell"] is not None:
+            if st["clen"] < MAX_CELL_CHARS: st["cell"].append(d); st["clen"] += len(d)
+        elif st["pbuf"] is not None:
+            if st["plen"] < MAX_CELL_CHARS: st["pbuf"].append(d); st["plen"] += len(d)
+    def end(n):
+        if n == "tc" and st["depth"] == 1 and st["cell"] is not None:
+            st["row"].append("".join(st["cell"])[:MAX_CELL_CHARS]); st["cell"] = None
+        elif n == "tr" and st["depth"] == 1 and st["row"] is not None:
+            if st["row"]:
+                st["seen"] += 1; st["width"] = max(st["width"], len(st["row"]))
+                if len(st["tbl"]) <= MAX_ROW_LOAD and (len(st["tbl"]) + 1) * max(st["width"], 1) <= MAX_CELLS: st["tbl"].append(st["row"])
+            st["row"] = None
+        elif n == "tbl":
+            if st["depth"] == 1 and st["tbl"] is not None:
+                g = st["tbl"]
+                if st["seen"] > len(g): g.note = f"Only the first {len(g) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+                if g: out[f"table_{st['ntbl']}"] = g
+                st["tbl"] = None
+            st["depth"] -= 1
+        elif n == "p" and st["pbuf"] is not None:
+            txt = "".join(st["pbuf"]).strip()
+            if txt:
+                st["pseen"] += 1
+                if len(st["paras"]) <= MAX_ROW_LOAD: st["paras"].append(txt[:MAX_CELL_CHARS])
+            st["pbuf"] = None
+    stream_xml(z, "word/document.xml", start, end, chars)
+    skipped = max(0, st["ntbl"] - MAX_SHEETS); extra = []
+    if skipped: extra.append(f"{skipped} more table(s) were not read (limit {MAX_SHEETS}).")
+    if st["pseen"] > len(st["paras"]): extra.append(f"Only the first {len(st['paras']):,} text lines were loaded (row limit {MAX_ROW_LOAD:,}).")
+    out["text"] = capped([["line", "text"]] + [[str(i), p] for i, p in enumerate(st["paras"], 1)], extra=" ".join(extra))
     return out
 
 def tables_from_pdf(data):
     """Read text with poppler's pdftotext (must be installed). Output is capped while it is being read."""
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     import threading
-    try: p = subprocess.Popen(["pdftotext", "-layout", "-", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)   # memory and CPU of the converter are bounded
     except OSError: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
     timer = threading.Timer(30, p.kill); timer.start()
     def feed():
@@ -201,6 +287,7 @@ def tables_from_pdf(data):
     raw = p.stdout.read(MAX_PDF_BYTES + 1); cut = len(raw) > MAX_PDF_BYTES
     if cut: p.kill()
     p.wait(); timer.cancel()
+    if p.returncode == 127: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
     if p.returncode not in (0, None) and not cut and not raw: raise ValueError("could not read this PDF (is it encrypted or damaged?)")
     txt = raw[:MAX_PDF_BYTES].decode("utf-8", "replace")
     rows = [["page", "line", "text"]]; clipped = False; stop = False
@@ -248,11 +335,31 @@ def convert(filename, data):
     raise ValueError("Unsupported file type: " + (ext or "none"))
 
 def num(v):
-    s = str(v).replace(",", "").replace("$", "").strip()
+    """Parse a typed number. Handles both locales explicitly: 1,234.56 and 1.234,56 both work;
+    a lone comma is a thousands separator only in a full thousands pattern (1,234), else a decimal mark (1,56)."""
+    s = str(v).replace("$", "").strip()
     if not s or "_" in s or len(s) > 40: return None
+    if "," in s:
+        if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")   # 1.234,56
+        elif re.fullmatch(r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")        # 1,234 or 1,234.5
+        elif re.fullmatch(r"[+-]?\d+,\d+", s): s = s.replace(",", ".")                          # 1,56
+        else: s = s.replace(",", "")
     try: x = float(s)
     except ValueError: return None
     return x if math.isfinite(x) else None
+
+INT_RE = re.compile(r"^[+-]?\d+$"); LEAD0_RE = re.compile(r"^[+-]?0\d")
+def _clean(v): return str(v).replace(",", "").replace("$", "").strip()
+def _exact(v):
+    """int when the digits fit exactly (64-bit, no leading zeros), else float when 15 significant
+    digits hold it exactly, else None - the caller keeps the column as text so no digit is rounded."""
+    s = _clean(v)
+    if INT_RE.match(s):
+        if LEAD0_RE.match(s): return None
+        i = int(s)
+        return i if abs(i) <= 9223372036854775807 else None
+    if len(re.sub(r"\D", "", s.lower().split("e")[0]).lstrip("0")) > 15: return None
+    return num(v)
 
 def looks_like_header(row):
     """A header row is all text. A first row holding numbers is data, even when it comes first
@@ -295,7 +402,11 @@ def analyse(grid, name):
     for i, n in enumerate(names[:300]):
         raw = [str(r[i]).strip() for r in rows]; vals = [v for v in raw if v != ""]
         c = {"name": n, "n": len(rows), "missing": len(rows) - len(vals), "distinct": len(set(vals))}
-        if vals and all(num(v) is not None for v in vals): c["kind"] = "number"; c["vals"] = [num(v) for v in vals]; c["raw"] = [num(v) if v != "" else None for v in raw]
+        if vals and all(num(v) is not None for v in vals):
+            if all(_exact(v) is not None for v in vals): c["kind"] = "number"; c["vals"] = [_exact(v) for v in vals]; c["raw"] = [_exact(v) if v != "" else None for v in raw]
+            else:
+                c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
+                notes.append(f"Column {n} is kept as text to preserve its exact digits (a number type would round them).")
         elif vals and all(is_date(v) for v in vals): c["kind"] = "date"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
         else: c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
         cols.append(c)
@@ -320,8 +431,8 @@ def pearson(a, b):
 def fmt(x):
     if x is None: return ""
     if isinstance(x, float):
-        if abs(x) >= 1000: return f"{x:,.0f}"
-        return f"{x:,.2f}".rstrip("0").rstrip(".")
+        if x == int(x) and abs(x) < 1e15: return f"{int(x):,}"
+        return f"{x:,.4f}".rstrip("0").rstrip(".")   # decimals survive at any size
     return f"{x:,}" if isinstance(x, int) else str(x)
 
 def partial_edges(dvals):
@@ -333,17 +444,29 @@ def partial_edges(dvals):
     except (ValueError, calendar.IllegalMonthError): return False, False
     return int(lo[8:10]) > 3, int(hi[8:10]) < dim - 2
 
+AGG = {"sum": sum, "mean": statistics.fmean, "max": max, "min": min}
 def trend(a):
-    """Monthly sum of the best measure over the first date column. Points are (month, value, is_partial)."""
-    d = next((c for c in a["cols"] if c["kind"] == "date"), None); ms = [c for c in a["cols"] if c["kind"] == "number" and c["distinct"] > 2]
-    if not d or not ms: return None
-    m = max(ms, key=lambda c: sum(1 for k in ("revenue", "sales", "amount", "total", "price", "cost") if k in c["name"]) * 1e9 + c["distinct"])
-    agg = {}
-    for dv, mv in zip(d["raw"], m["raw"]):
-        if dv and mv is not None: agg[dv[:7]] = agg.get(dv[:7], 0) + mv
-    if len(agg) < 3: return None
-    months = sorted(agg); fp, lp = partial_edges([v for v in d["raw"] if v])
-    return (d["name"], m["name"], [(k, agg[k], (fp and k == months[0]) or (lp and k == months[-1])) for k in months])
+    """Monthly aggregate over a date column. The --date/--measure/--agg flags choose; anything not
+    chosen is guessed (first date column, best-named measure, sum) and the report says so.
+    Returns (date column, label, aggregation, guessed, [(month, value, is_partial)])."""
+    date, measure, agg = a.get("trend_opts", (None, None, "sum"))
+    ds = [c for c in a["cols"] if c["kind"] == "date"]
+    d = next((c for c in ds if c["name"] == date), None) if date else (ds[0] if ds else None)
+    ms = [c for c in a["cols"] if c["kind"] == "number" and c["distinct"] > 2]
+    m = (next((c for c in ms if c["name"] == measure), None) if measure else
+         (max(ms, key=lambda c: sum(1 for k in ("revenue", "sales", "amount", "total", "price", "cost") if k in c["name"]) * 1e9 + c["distinct"]) if ms else None))
+    if not d or (agg != "count" and not m): return None
+    guessed = not (date and (measure or agg == "count"))
+    groups = {}
+    for i, dv in enumerate(d["raw"]):
+        if not dv: continue
+        if agg == "count": groups[dv[:7]] = groups.get(dv[:7], 0) + 1
+        elif m["raw"][i] is not None: groups.setdefault(dv[:7], []).append(m["raw"][i])
+    monthly = groups if agg == "count" else {k: AGG[agg](v) for k, v in groups.items()}
+    if len(monthly) < 3: return None
+    months = sorted(monthly); fp, lp = partial_edges([v for v in d["raw"] if v])
+    return (d["name"], "rows" if agg == "count" else m["name"], agg, guessed,
+            [(k, monthly[k], (fp and k == months[0]) or (lp and k == months[-1])) for k in months])
 
 def findings(a):
     f = []; n = a["rows"]
@@ -369,13 +492,14 @@ def findings(a):
     for _, r, x, y in sorted(best, reverse=True)[:3]: f.append(("info", f"{x} and {y} move {'together' if r > 0 else 'in opposite directions'} (correlation {r:.2f}). That shows they are linked, not that one causes the other."))
     t = trend(a)
     if t:
-        pts = t[2]; full = [p for p in pts if not p[2]]; part = [p[0] for p in pts if p[2]]
+        pts = t[4]; full = [p for p in pts if not p[2]]; part = [p[0] for p in pts if p[2]]
         if len(full) >= 2:
             hi = max(full, key=lambda p: p[1]); lo = min(full, key=lambda p: p[1]); first, last = full[0][1], full[-1][1]
-            msg = f"{t[1]} by month: highest in {hi[0]} ({fmt(hi[1])}), lowest in {lo[0]} ({fmt(lo[1])})."
+            msg = f"{t[1]} by month ({t[2]}): highest in {hi[0]} ({fmt(hi[1])}), lowest in {lo[0]} ({fmt(lo[1])})."
             if first: msg += f" First to last full month ({full[0][0]} to {full[-1][0]}): {fmt(last - first)} ({(last - first) / first:+.0%})."
-        else: msg = f"{t[1]} by month: fewer than two full months of data, so no month-to-month comparison is made."
+        else: msg = f"{t[1]} by month ({t[2]}): fewer than two full months of data, so no month-to-month comparison is made."
         if part: msg += f" Partial month{'s' if len(part) > 1 else ''} left out: {', '.join(part)} (the data does not cover the whole month)."
+        if t[3]: msg += " The date column, measure and aggregation were guessed; choose them with --date, --measure and --agg."
         f.append(("info", msg))
     return f
 
@@ -432,7 +556,7 @@ def render(a, title):
     h.append('<h2>At a glance</h2><div class="kpis">' + "".join(f'<div class="card kpi"><b>{E(v)}</b><span>{E(k)}</span></div>' for k, v in [("rows", fmt(n)), ("columns", fmt(len(a["cols"]))), ("empty cells", f"{miss / cells:.1%}"), ("duplicate rows", fmt(a["dup"]))]) + "</div>")
     for note in a["notes"]: h.append(f'<div class="f warn">{E(note)}</div>')
     h.append("<h2>Key findings</h2>" + ("".join(f'<div class="f {k}">{E(s)}</div>' for k, s in F) or '<div class="f">Nothing unusual found.</div>'))
-    if t: h.append(f'<h2>{E(t[1])} by month</h2><div class="card">{line(t[2])}{"<div class=mut>* Hollow point and dashed line: partial month (the data does not cover the whole month). It is left out of the findings.</div>" if any(p[2] for p in t[2]) else ""}</div>')
+    if t: h.append(f'<h2>{E(t[1])} by month ({E(t[2])})</h2><div class="card">{line(t[4])}{"<div class=mut>* Hollow point and dashed line: partial month (the data does not cover the whole month). It is left out of the findings.</div>" if any(p[2] for p in t[4]) else ""}</div>')
     h.append('<h2>Columns</h2><div class="cols">')
     for c in a["cols"]:
         h.append(f'<div class="card"><b>{E(c["name"])}</b><span class="tag">{c["kind"]}</span><div class="mut">{c["n"] - c["missing"]:,} filled, {c["missing"]:,} empty, {c["distinct"]:,} distinct</div>')
@@ -449,12 +573,14 @@ def render(a, title):
 
 def md(x): return re.sub(r"([\\`*_{}\[\]<>|#])", r"\\\1", str(x)).replace("\n", " ")
 def to_markdown(a, title):
-    out = [f"# {md(title)}", "", f"{a['rows']:,} rows, {len(a['cols'])} columns, {a['dup']:,} duplicate rows.", "", "## Key findings", ""] + [f"- {md(s)}" for _, s in findings(a)] + ["", "## Columns", "", "| column | type | empty | distinct |", "|---|---|---|---|"]
+    out = [f"# {md(title)}", "", f"{a['rows']:,} rows, {len(a['cols'])} columns, {a['dup']:,} duplicate rows.", ""]
+    if a["notes"]: out += ["## Import notes", ""] + [f"- {md(x)}" for x in a["notes"]] + [""]
+    out += ["## Key findings", ""] + [f"- {md(s)}" for _, s in findings(a)] + ["", "## Columns", "", "| column | type | empty | distinct |", "|---|---|---|---|"]
     return "\n".join(out + [f"| {md(c['name'])} | {c['kind']} | {c['missing']} | {c['distinct']} |" for c in a["cols"]]) + "\n"
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Make a self-contained HTML report from a data file")
-    ap.add_argument("--version", action="version", version="reportkit " + __version__); ap.add_argument("file"); ap.add_argument("-o", "--out", default=None); ap.add_argument("--title"); ap.add_argument("--sheet", help="sheet/table name when the file has several"); ap.add_argument("--md", action="store_true", help="also write a Markdown summary")
+    ap.add_argument("--version", action="version", version="reportkit " + __version__); ap.add_argument("file"); ap.add_argument("-o", "--out", default=None); ap.add_argument("--title"); ap.add_argument("--sheet", help="sheet/table name when the file has several"); ap.add_argument("--md", action="store_true", help="also write a Markdown summary"); ap.add_argument("--date", help="date column for the monthly chart"); ap.add_argument("--measure", help="number column for the monthly chart"); ap.add_argument("--agg", choices=["sum", "mean", "max", "min", "count"], help="monthly aggregation (default: sum)")
     a = ap.parse_args(argv)
     try:
         with open(a.file, "rb") as fh: raw = fh.read(MAX_INPUT + 1)   # never read more than the cap
@@ -464,6 +590,11 @@ def main(argv=None):
         key = a.sheet if a.sheet else next(iter(tables))
         title = a.title or os.path.splitext(os.path.basename(a.file))[0].replace("_", " ").title() + " report"
         res = analyse(tables[key], os.path.basename(a.file) + (f" / {key}" if key else ""))
+        if a.date or a.measure or a.agg:
+            kinds = {c["name"]: c["kind"] for c in res["cols"]}
+            if a.date and kinds.get(a.date) != "date": sys.exit(f'no date column named "{a.date}". Columns: ' + ", ".join(f"{k} ({v})" for k, v in kinds.items()))
+            if a.measure and kinds.get(a.measure) != "number": sys.exit(f'no number column named "{a.measure}". Columns: ' + ", ".join(f"{k} ({v})" for k, v in kinds.items()))
+            res["trend_opts"] = (a.date, a.measure, a.agg or "sum")
         out = a.out or os.path.splitext(a.file)[0] + "_report.html"
         page = render(res, title); mdtext = to_markdown(res, title) if a.md else None
     except (ValueError, OSError, KeyError, IndexError, StopIteration, csv.Error, zipfile.BadZipFile, RecursionError, MemoryError, json.JSONDecodeError, ET.ParseError) as e:
