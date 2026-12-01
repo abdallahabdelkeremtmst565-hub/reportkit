@@ -1,4 +1,4 @@
-import io, json, os, subprocess, sys, tempfile, unittest, zipfile
+import io, json, math, os, subprocess, sys, tempfile, unittest, zipfile
 import reportkit as r
 
 def grid(text): return r.convert("t.csv", text.encode())[""]
@@ -144,6 +144,56 @@ class T(unittest.TestCase):
         try: out = r.tables_from_pdf(b"%PDF-1.4 fake")
         finally: subprocess.Popen, threading.Timer = oldp, oldt
         self.assertIn("partial", out["text"].note)
+    def test_pdf_timeout_real_poppler(self):
+        # the real converter, really killed by the timer: no mocks (Pally)
+        if not HAVE_PDFTOTEXT: self.skipTest("needs pdftotext")
+        import time
+        data = make_big_pdf(20000)
+        old = r.PDF_TIMEOUT; r.PDF_TIMEOUT = 0.3; t0 = time.time()
+        try:
+            try: msg = r.tables_from_pdf(data)["text"].note
+            except ValueError as e: msg = str(e)
+        finally: r.PDF_TIMEOUT = old
+        self.assertIn("was stopped", msg)
+        self.assertLess(time.time() - t0, 25)
+    def test_ragged_rows_count_real_cells(self):
+        wide_row = ",".join(["x"] * 500)
+        g = r.rows_from_csv(("a\n" + (wide_row + "\n") * 5000).encode())
+        self.assertLessEqual(len(g), r.MAX_CELLS // 500 + 2)
+        self.assertIn("Only the first", g.note)
+    def test_huge_field_is_clipped_not_an_error(self):
+        g = r.rows_from_csv(b"a,b\n" + b"x" * 2_000_000 + b",1\n")   # was: csv.Error "field larger than field limit"
+        self.assertEqual(len(g[1][0]), r.MAX_CELL_CHARS)
+        self.assertIn("shortened", g.note)
+    def test_malformed_separators_refused_and_noted(self):
+        a = r.analyse(grid('v\n"1,2,3"\n"4,5,6"\n'), "t")
+        self.assertEqual(a["cols"][0]["kind"], "text")   # never strip-and-fabricate 123
+        self.assertTrue(any("fit no known number pattern" in n for n in a["notes"]))
+    def test_ambiguous_auto_warns_both_ways(self):
+        a = r.analyse(grid("v\n1,234\n2,345\n"), "t")   # auto decides dot: all groups are 3 digits
+        self.assertEqual(a["cols"][0]["kind"], "number")
+        self.assertTrue(any("read as thousands" in n for n in a["notes"]))
+        a = r.analyse(grid("v\n1,25\n2,75\n"), "t", "dot")
+        self.assertTrue(any("not valid thousands groups" in n for n in a["notes"]))
+        a = r.analyse(grid("v\n1,234\n2,345\n"), "t", "comma")
+        self.assertTrue(any("decimal mark" in n and "1,234" in n for n in a["notes"]))
+    def test_underflow_values_warn(self):
+        a = r.analyse(grid("v\n1e-400\n2e-500\n"), "t")
+        self.assertEqual(a["cols"][0]["kind"], "text")
+        self.assertTrue(any("smaller than a float can hold" in n for n in a["notes"]))
+        a = r.analyse(grid("v\n1e-400\n5\n"), "t")   # mixed: the tiny value is named
+        self.assertTrue(any("would read as zero" in n for n in a["notes"]))
+    def test_mixed_number_and_text_column_is_noted(self):
+        a = r.analyse(grid("v\n5\nabc\n"), "t")
+        self.assertEqual(a["cols"][0]["kind"], "text")
+        self.assertTrue(any("mixes numbers" in n for n in a["notes"]))
+    def test_median_even_count_near_float_max_stays_finite(self):
+        a = r.analyse(grid("v\n9.5e307\n9.9e307\n"), "t")
+        med = r.numstats(a["cols"][0])["median"]
+        self.assertEqual(med, 9.7e307)   # statistics.median's (a + b) / 2 overflowed to inf here
+        self.assertTrue(math.isfinite(med))
+        a = r.analyse(grid("v\n-9.9e307\n9.9e307\n"), "t")
+        self.assertEqual(r.numstats(a["cols"][0])["median"], 0.0)
     def test_dtd_rejected(self):
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w"); z.writestr("word/document.xml", '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><x>&a;</x>'); z.close()
         with self.assertRaises(ValueError): r.convert("x.docx", b.getvalue())
@@ -181,6 +231,20 @@ def make_pdf(lines):
     objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
             f"<< /Length {len(text)} >>\nstream\n{text}\nendstream", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out = b"%PDF-1.4\n"; offs = []
+    for i, o in enumerate(objs, 1): offs.append(len(out)); out += f"{i} 0 obj\n{o}\nendobj\n".encode()
+    x = len(out); out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode() + b"".join(f"{o:010d} 00000 n \n".encode() for o in offs)
+    return out + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n".encode()
+
+def make_big_pdf(pages):
+    """A real multi-page PDF large enough that pdftotext needs more than a moment (no libraries)."""
+    kids = " ".join(f"{3 + i * 2} 0 R" for i in range(pages))
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", f"<< /Type /Pages /Kids [{kids}] /Count {pages} >>"]
+    for i in range(pages):
+        text = "BT /F1 12 Tf 72 720 Td (row one) Tj T* (row two) Tj ET"
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {4 + i * 2} 0 R /Resources << /Font << /F1 {3 + pages * 2} 0 R >> >> >>")
+        objs.append(f"<< /Length {len(text)} >>\nstream\n{text}\nendstream")
+    objs.append("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
     out = b"%PDF-1.4\n"; offs = []
     for i, o in enumerate(objs, 1): offs.append(len(out)); out += f"{i} 0 obj\n{o}\nendobj\n".encode()
     x = len(out); out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode() + b"".join(f"{o:010d} 00000 n \n".encode() for o in offs)
@@ -399,7 +463,8 @@ class LocaleOptionTests(unittest.TestCase):
     def test_locale_auto_thousands_vs_decimal(self):
         a = r.analyse(grid("n\n1,234\n2,345\n"), "t")
         self.assertEqual(a["cols"][0]["vals"], [1234, 2345])   # clean thousands groups stay thousands
-        self.assertFalse(any("decimal comma" in n for n in a["notes"]))
+        self.assertFalse(any("uses a decimal comma" in n for n in a["notes"]))   # not READ as decimal comma
+        self.assertTrue(any("read as thousands" in n for n in a["notes"]))   # but the ambiguity is announced
         a = r.analyse(grid("n\n1,25\n2,50\n"), "t")
         self.assertEqual(a["cols"][0]["vals"], [1.25, 2.5])   # non-thousands comma groups are decimals
         self.assertTrue(any("decimal comma" in n for n in a["notes"]))
