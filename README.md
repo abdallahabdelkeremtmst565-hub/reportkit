@@ -2,16 +2,7 @@
 
 Give it a data file, get one self-contained HTML report you can open, print to PDF or email. It checks data quality, draws the charts, and writes the findings in plain English. One Python file, no pip install, nothing leaves your machine. Headers in any alphabet are kept as written, and a first row that looks like data (a summary tab such as `Total,5000`) is kept as data under generated column names, with a note in the report.
 
-## Screenshots
-All screenshots use the synthetic sample data in `sample/`. No real or personal data.
-
-| Report, light | Report, dark |
-|---|---|
-| ![Report, light](docs/01-report-light.svg) | ![Report, dark](docs/02-report-dark.svg) |
-
-| Report on a phone | Fresh render, desktop (v0.3.6) | Fresh render, mobile (v0.3.6) |
-|---|---|---|
-| ![Report on a phone](docs/03-report-mobile.svg) | ![Generated report, desktop](docs/report-demo-desktop.svg) | ![Generated report, mobile](docs/report-demo-mobile.svg) |
+![Report, light](docs/01-report-light.svg)
 
 ```
 python3 reportkit.py sample/marketing.csv            # writes sample/marketing_report.html
@@ -19,9 +10,9 @@ python3 reportkit.py book.xlsx --sheet Q1 --md       # one sheet, plus a Markdow
 python3 reportkit.py doc.docx -o out.html --title "Q1 review"
 ```
 
-Inputs: `.csv .tsv .xlsx .docx` (tables) `.json` (list of objects) `.pdf` (text lines). Excel date cells become ISO dates, not serial numbers. PDF import reads text only, never tables: a table inside a PDF becomes plain text lines. Whole numbers keep every digit (64-bit integers, decimals to 15 significant digits; anything longer stays text, with a note). The monthly chart guesses its date column, measure and aggregation and says so; choose them with `--date`, `--measure` and `--agg` (sum, mean, max, min, count). Number parsing auto-detects a decimal-comma locale per column (`1,25` reads as 1.25, `1,234` as 1234); when every value looks like a thousands group but is really decimal, force it with `--decimal comma` (or pin standard parsing with `--decimal dot`).
+Inputs: `.csv .tsv .xlsx .docx` (tables) `.json` (list of objects) `.pdf` (text lines). Excel date cells become ISO dates, not serial numbers. PDF import reads text only, never tables: a table inside a PDF becomes plain text lines. Whole numbers keep every digit (64-bit integers, decimals to 15 significant digits; anything longer stays text, with a note). The monthly chart guesses its date column, measure and aggregation and says so; choose them with `--date`, `--measure` and `--agg` (sum, mean, max, min, count). Number parsing auto-detects a decimal-comma locale per column (`1,25` reads as 1.25, `1,234` as 1234); when every value looks like a thousands group but is really decimal, force it with `--decimal comma` (or pin standard parsing with `--decimal dot`). Ambiguous values are never read silently: the report says when `1,234` was read as thousands or as `1.234`, and when `1,25` in a dot-locale column was read with the comma as a decimal mark. A comma that fits no known number pattern (`1,2,3`) is rejected as text with a note, never silently stripped into `123`. A value too small for a float (`1e-400`) stays text with a note instead of becoming `0`. A column that mixes numbers and other values is kept as text and the report names the first value that is not a number.
 
-**PDF needs poppler.** PDF text is read with the `pdftotext` program. Install it first (`sudo apt install poppler-utils` or `brew install poppler`). Without it, PDF files give a clear error and everything else still works. Scanned PDFs have no text and need OCR first. Version: `python3 reportkit.py --version` (also printed in every report).
+**PDF needs poppler.** PDF text is read with the `pdftotext` program. Install it first (`sudo apt install poppler-utils` or `brew install poppler`). Without it, PDF files give a clear error and everything else still works. Scanned PDFs have no text and need OCR first. If the conversion fails part-way or is stopped by the 30-second timeout, the report says the text is partial; it never presents partial text as complete. Version: `python3 reportkit.py --version` (also printed in every report).
 
 ## What is in the report
 
@@ -34,7 +25,6 @@ Inputs: `.csv .tsv .xlsx .docx` (tables) `.json` (list of objects) `.pdf` (text 
 |---|---|
 | ![](docs/02-report-dark.svg) | ![](docs/03-report-mobile.svg) |
 
-The sample report is in `sample/marketing_report.html` (print it to PDF from the browser). The sample data is synthetic.
 
 ## Safety
 
@@ -44,7 +34,7 @@ The sample report is in `sample/marketing_report.html` (print it to PDF from the
 
 ## What gets cut, and how you are told
 
-Every cut is reported in a yellow box at the top of the report (and nothing is cut silently): more than 200,000 rows, more than 2,000,000 cells, more than 1,000 columns (or 1,000 distinct JSON keys), more than 300 columns profiled, cells over 5,000 characters, sheets or tables beyond 50, PDF text beyond 20 MB. Input files over 50 MB are refused before they are read.
+Every cut is reported in a yellow box at the top of the report (and nothing is cut silently): more than 200,000 rows, more than 2,000,000 cells, more than 1,000 columns (or 1,000 distinct JSON keys), more than 300 columns profiled, cells over 5,000 characters, sheets or tables beyond 50, PDF text beyond 20 MB, partial PDF conversions. Input files over 50 MB are refused before they are read.
 
 ## Limits
 
@@ -55,7 +45,7 @@ Every cut is reported in a yellow box at the top of the report (and nothing is c
 ## Tests
 
 ```
-python3 test.py     # 51 checks: large input, spreadsheet, PDF (generated in the test), partial months, every truncation warning, byte caps
+python3 test.py     # the full suite: large input, spreadsheet, PDF (generated in the test, incl. a real pdftotext timeout), partial months, every truncation warning, byte caps
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same tests on Python 3.10, 3.12 and 3.13 (3.9 cannot be installed on the GitHub runner) with poppler installed, so the PDF tests really run there. Python 3.10+ is required. Locally the PDF tests are skipped when `pdftotext` is missing.
