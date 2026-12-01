@@ -39,7 +39,7 @@ The sample report is in `sample/marketing_report.html` (print it to PDF from the
 ## Safety
 
 - Every value from your file is HTML-escaped. The report has one tiny inline script (theme and print buttons) locked by a CSP hash, no inline handlers, and loads nothing from the network (tests check this).
-- Office files are streamed (no whole-file XML tree), 50 MB cap per part, XML with DTDs or entities refused. Limits: 1,000 columns, 200,000 rows, 2,000,000 cells, correlations over the first 20 numeric columns; the report shows a warning when data is cut. NaN, inf, 1e999 and 1_000 are treated as text.
+- Office files are streamed (no whole-file XML tree), 50 MB cap per part, 200 MB total uncompressed, 5,000 parts, a 100:1 compression-ratio cap, XML with DTDs or entities refused. Limits: 1,000 columns, 200,000 rows, 2,000,000 cells, correlations over the first 20 numeric columns; the report shows a warning when data is cut. NaN, inf, 1e999 and 1_000 are treated as text. A full 200,000-row file peaks around 200 MB of RAM, so the row cap is the practical size limit.
 - PDFs are read through a pipe to `pdftotext`; nothing is written to disk except the report you ask for.
 
 ## What gets cut, and how you are told
@@ -55,10 +55,10 @@ Every cut is reported in a yellow box at the top of the report (and nothing is c
 ## Tests
 
 ```
-python3 test.py     # 44 checks: large input, spreadsheet, PDF (generated in the test), partial months, every truncation warning, byte caps
+python3 test.py     # 51 checks: large input, spreadsheet, PDF (generated in the test), partial months, every truncation warning, byte caps
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same tests on Python 3.9, 3.10 and 3.12 with poppler installed, so the PDF tests really run there. Locally the PDF tests are skipped when `pdftotext` is missing.
+CI (`.github/workflows/ci.yml`) runs the same tests on Python 3.10, 3.12 and 3.13 (3.9 cannot be installed on the GitHub runner) with poppler installed, so the PDF tests really run there. Python 3.10+ is required. Locally the PDF tests are skipped when `pdftotext` is missing.
 
 ## License
 
