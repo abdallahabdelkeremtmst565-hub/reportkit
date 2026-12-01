@@ -5,7 +5,7 @@ Zero third-party dependencies (Python 3.9+). Ideas credited in NOTICE.md."""
 import base64, calendar, csv, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.0"
+__version__ = "0.3.2"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -15,7 +15,8 @@ class Grid(list):
     note = ""
 
 def clean_name(s, used=()):
-    s = re.sub(r"[^0-9a-zA-Z_]+", "_", str(s).strip()).strip("_").lower()[:60] or "col"
+    # \w keeps non-ASCII letters (Arabic, accented Latin, CJK...) so original headers survive.
+    s = re.sub(r"[^\w]+", "_", str(s).strip()).strip("_").lower()[:60] or "col"
     if s[0].isdigit(): s = "c_" + s
     base, n = s, 2
     while s in used: s, n = f"{base}_{n}", n + 1
@@ -253,15 +254,39 @@ def num(v):
     except ValueError: return None
     return x if math.isfinite(x) else None
 
+def looks_like_header(row):
+    """A header row is all text. A first row holding numbers is data, even when it comes first
+    (summary tabs like a label/value sheet whose first row is Total, 5000)."""
+    filled = [str(c).strip() for c in row if str(c).strip() != ""]
+    return bool(filled) and all(num(c) is None for c in filled)
+
+def with_generated_header(grid, note=""):
+    """Prepend col_1..col_N as the header when the first row is data; keeps the row and says so."""
+    hdr = [f"col_{i + 1}" for i in range(len(grid[0]))]
+    g = Grid([hdr] + [list(r) for r in grid])
+    g.note = (note + " The first row looked like data, not column names, so the columns are named col_1, col_2, ... and that row was kept as data.").strip()
+    return g
+
 
 # ---------- analysis ----------
 DATE_RE = re.compile(r"^\d{4}-\d{2}(-\d{2})?([T ]\d{2}:\d{2}(:\d{2})?)?$")
+def is_date(v):
+    """ISO-looking date with a real month (1-12) and, when present, a real day for that month."""
+    if not DATE_RE.match(v): return False
+    y, m = int(v[:4]), int(v[5:7])
+    if not 1 <= m <= 12: return False
+    if len(v) >= 10 and not 1 <= int(v[8:10]) <= calendar.monthrange(y, m)[1]: return False
+    return True
 
 def analyse(grid, name):
-    if len(grid) < 2: raise ValueError("need a header row and at least one data row")
+    if len(grid) < 1: raise ValueError("empty file")
     notes = [getattr(grid, "note", "").strip()] if getattr(grid, "note", "") else []
     g = capped(grid); grid = g
     if g.note and g.note.strip() not in notes: notes.append(g.note.strip())
+    if not looks_like_header(grid[0]):
+        grid = with_generated_header(grid)
+        notes.append(grid.note)
+    if len(grid) < 2: raise ValueError("need at least one data row")
     names = []
     for h in grid[0]: names.append(clean_name(h, names))
     rows = [r + [""] * (len(names) - len(r)) for r in grid[1:]]
@@ -271,7 +296,7 @@ def analyse(grid, name):
         raw = [str(r[i]).strip() for r in rows]; vals = [v for v in raw if v != ""]
         c = {"name": n, "n": len(rows), "missing": len(rows) - len(vals), "distinct": len(set(vals))}
         if vals and all(num(v) is not None for v in vals): c["kind"] = "number"; c["vals"] = [num(v) for v in vals]; c["raw"] = [num(v) if v != "" else None for v in raw]
-        elif vals and all(DATE_RE.match(v) for v in vals): c["kind"] = "date"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
+        elif vals and all(is_date(v) for v in vals): c["kind"] = "date"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
         else: c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
         cols.append(c)
     dup = len(rows) - len({tuple(r) for r in rows})
@@ -303,7 +328,9 @@ def partial_edges(dvals):
     """(first_month_partial, last_month_partial) judged from day-level dates. Month-only dates cannot be judged."""
     ds = sorted(v[:10] for v in dvals if v and len(v) >= 10)
     if not ds: return False, False
-    lo, hi = ds[0], ds[-1]; dim = calendar.monthrange(int(hi[:4]), int(hi[5:7]))[1]
+    lo, hi = ds[0], ds[-1]
+    try: dim = calendar.monthrange(int(hi[:4]), int(hi[5:7]))[1]; int(lo[8:10])
+    except (ValueError, calendar.IllegalMonthError): return False, False
     return int(lo[8:10]) > 3, int(hi[8:10]) < dim - 2
 
 def trend(a):
