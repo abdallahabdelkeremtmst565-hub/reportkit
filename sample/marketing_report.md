@@ -11,7 +11,7 @@
 - revenue has 11 unusual value(s) outside the typical range (165 to 437 is the middle half; max is 4,320).
 - visits and orders move together (correlation 0.69). That shows they are linked, not that one causes the other.
 - orders and revenue move together (correlation 0.63). That shows they are linked, not that one causes the other.
-- revenue by month: highest in 2026-01 (22,300), lowest in 2026-03 (16,852). First to last full month (2026-01 to 2026-05): -1,346 (-6%). Partial month left out: 2026-06 (the data does not cover the whole month).
+- revenue by month (sum): highest in 2026-01 (22,300), lowest in 2026-03 (16,852). First to last full month (2026-01 to 2026-05): -1,346 (-6%). Partial month left out: 2026-06 (the data does not cover the whole month). The date column, measure and aggregation were guessed; choose them with --date, --measure and --agg.
 
 ## Columns
 
