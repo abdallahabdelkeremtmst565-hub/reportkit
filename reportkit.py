@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""ReportKit: turn a data file (CSV, Excel, Word tables, JSON, PDF text) into one self-contained,
+printable HTML report with data-quality checks, charts and plain-English findings.
+Zero third-party dependencies (Python 3.9+). Ideas credited in NOTICE.md."""
+import base64, csv, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
+import xml.etree.ElementTree as ET
+MAX_COLS, MAX_SHEETS = 1000, 50
+
+MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
+class Grid(list):
+    """Rows of cells plus an optional human-readable note about truncation."""
+    note = ""
+
+def clean_name(s, used=()):
+    s = re.sub(r"[^0-9a-zA-Z_]+", "_", str(s).strip()).strip("_").lower()[:60] or "col"
+    if s[0].isdigit(): s = "c_" + s
+    base, n = s, 2
+    while s in used: s, n = f"{base}_{n}", n + 1
+    return s
+
+def capped(grid, rows_seen=None):
+    """Enforce the row, column and total-cell caps while keeping a note."""
+    if not grid: return grid
+    g = Grid(); width = min(max(len(grid[0]), 1), MAX_COLS); limit = min(MAX_ROW_LOAD + 1, MAX_CELLS // width + 1)
+    for i, r in enumerate(grid):
+        if i >= limit: break
+        g.append(r[:MAX_COLS])
+    total = rows_seen if rows_seen is not None else len(grid)
+    if len(g) < total: g.note = f"Only the first {len(g) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+    if len(grid[0]) > MAX_COLS: g.note += f" Only the first {MAX_COLS} columns were loaded."
+    return g
+
+def rows_from_csv(data):
+    text = data.decode("utf-8-sig", "replace")
+    try: dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
+    except csv.Error: dialect = csv.excel
+    old = csv.field_size_limit(1_000_000)
+    out = Grid(); seen = 0; width = None
+    try:
+        for r in csv.reader(io.StringIO(text), dialect):
+            if not any(c.strip() for c in r): continue
+            seen += 1
+            if width is None: width = min(len(r), MAX_COLS) or 1
+            if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width): out.append([c[:5000] for c in r[:MAX_COLS]])
+    except csv.Error as e: raise ValueError("could not read CSV: " + str(e)[:100])
+    finally: csv.field_size_limit(old)
+    if len(out) < seen: out.note = f"Only the first {len(out) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+    return out
+
+def safe_zip(data):
+    z = zipfile.ZipFile(io.BytesIO(data))
+    infos = z.infolist()
+    if len(infos) > 5000: raise ValueError("archive has too many parts")
+    if sum(i.file_size for i in infos) > 200 * 1024 * 1024 or any(i.file_size > PART_CAP for i in infos): raise ValueError("archive part is too large (limit 50 MB per part)")
+    return z
+
+def _no_dtd(*a): raise ValueError("XML with DTD/entities is not allowed")
+def _read_part(z, name, cap=PART_CAP):
+    try: raw = z.open(name).read(cap + 1)
+    except KeyError: raise ValueError(f"file is missing the part {name}")
+    if len(raw) > cap: raise ValueError("part too large")
+    return raw
+def safe_xml(raw):
+    """Parse small XML but refuse any DOCTYPE/entity, in any encoding."""
+    if not (raw.startswith(b"<") or raw.startswith(b"\xef\xbb\xbf<")): raise ValueError("unsupported XML encoding")
+    from xml.parsers import expat
+    p = expat.ParserCreate(); p.StartDoctypeDeclHandler = _no_dtd; p.EntityDeclHandler = _no_dtd
+    try: p.Parse(raw, True); return ET.fromstring(raw)
+    except (expat.ExpatError, ET.ParseError) as e: raise ValueError("bad XML: " + str(e)[:100])
+
+class _Stop(Exception): pass
+def stream_xml(z, name, start, end, chars):
+    """Feed a zip part to expat in chunks (no tree in memory); DOCTYPE/entities refused; byte-capped."""
+    from xml.parsers import expat
+    p = expat.ParserCreate(namespace_separator="}"); p.StartDoctypeDeclHandler = _no_dtd; p.EntityDeclHandler = _no_dtd
+    loc = lambda n: n.rsplit("}", 1)[-1]
+    p.StartElementHandler = lambda n, a: start(loc(n), a); p.EndElementHandler = lambda n: end(loc(n)); p.CharacterDataHandler = chars
+    try: f = z.open(name)
+    except KeyError: raise ValueError(f"file is missing the part {name}")
+    fed = 0; first = True
+    try:
+        while True:
+            chunk = f.read(65536)
+            if not chunk: break
+            if first:
+                if not (chunk.startswith(b"<") or chunk.startswith(b"\xef\xbb\xbf<")): raise ValueError("unsupported XML encoding")
+                first = False
+            fed += len(chunk)
+            if fed > PART_CAP: raise ValueError("part too large")
+            p.Parse(chunk, False)
+        p.Parse(b"", True)
+    except _Stop: pass
+    except expat.ExpatError as e: raise ValueError("bad XML: " + str(e)[:100])
+
+def _col_index(ref):
+    m = re.match(r"([A-Z]{1,3})\d*$", ref or "")
+    if not m: return None
+    idx = 0
+    for ch in m.group(1): idx = idx * 26 + ord(ch) - 64
+    if idx > MAX_COLS: raise ValueError(f"sheet has more than {MAX_COLS} columns")
+    return idx - 1
+
+def _shared_strings(z):
+    out = []; st = {"in_t": False, "cur": []}
+    def start(n, a):
+        if n == "t": st["in_t"] = True
+        elif n == "si": st["cur"] = []
+    def end(n):
+        if n == "t": st["in_t"] = False
+        elif n == "si":
+            out.append("".join(st["cur"])[:5000])
+            if len(out) > MAX_SHARED: raise ValueError("too many shared strings")
+    def chars(d):
+        if st["in_t"] and sum(map(len, st["cur"])) < 5000: st["cur"].append(d)
+    stream_xml(z, "xl/sharedStrings.xml", start, end, chars)
+    return out
+
+def _sheet_grid(z, path, ss):
+    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "buf": None, "tag": None, "seen": 0, "width": 0}
+    def start(n, a):
+        if n == "row": st["cells"] = {}
+        elif n == "c": st["ref"], st["t"], st["buf"] = a.get("r"), a.get("t"), None
+        elif n in ("v", "t") and st["cells"] is not None: st["tag"] = n; st["buf"] = (st["buf"] or []) if n == "t" else []
+    def chars(d):
+        if st["tag"] and st["buf"] is not None and sum(map(len, st["buf"])) < 5000: st["buf"].append(d)
+    def end(n):
+        if n in ("v", "t"): st["tag"] = None if n == "v" else st["tag"]
+        if n == "c" and st["cells"] is not None and st["buf"] is not None:
+            i = _col_index(st["ref"])
+            if i is not None:
+                val = "".join(st["buf"])
+                if st["t"] == "s":
+                    try: val = ss[int(val)]
+                    except (ValueError, IndexError): val = ""
+                if val != "": st["cells"][i] = val
+        elif n == "row" and st["cells"]:
+            st["seen"] += 1; width = max(st["cells"]) + 1; st["width"] = max(st["width"], width)
+            if len(grid) <= MAX_ROW_LOAD and (len(grid) + 1) * max(st["width"], 1) <= MAX_CELLS: grid.append([st["cells"].get(k, "") for k in range(width)])
+            elif st["seen"] > MAX_ROW_LOAD + 50: raise _Stop()
+            st["cells"] = None
+    stream_xml(z, path, start, end, chars)
+    if st["seen"] > len(grid): grid.note = f"Only the first {len(grid) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+    return grid
+
+def tables_from_xlsx(data):
+    z = safe_zip(data); out = {}
+    ss = _shared_strings(z) if "xl/sharedStrings.xml" in z.namelist() else []
+    wb = safe_xml(_read_part(z, "xl/workbook.xml", 5_000_000))
+    rel = {r.get("Id"): r.get("Target") for r in safe_xml(_read_part(z, "xl/_rels/workbook.xml.rels", 5_000_000))}
+    rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    for n_sheet, sh in enumerate(wb.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}sheet")):
+        if n_sheet >= MAX_SHEETS: break
+        target = (rel.get(sh.get(rid)) or "").lstrip("/")
+        if not target: continue
+        out[sh.get("name") or f"sheet{n_sheet + 1}"] = _sheet_grid(z, target if target.startswith("xl/") else "xl/" + target, ss)
+    return out
+
+def tables_from_docx(data):
+    z = safe_zip(data)
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    root = safe_xml(_read_part(z, "word/document.xml")); out = {}
+    for i, tbl in enumerate(root.iter(W + "tbl"), 1):
+        if i > MAX_SHEETS: break
+        grid = capped([["".join(t.text or "" for t in tc.iter(W + "t")) for tc in tr.iter(W + "tc")] for tr in tbl.iter(W + "tr")])
+        if grid: out[f"table_{i}"] = grid
+    paras = ["".join(t.text or "" for t in p.iter(W + "t")) for p in root.iter(W + "p")]
+    out["text"] = capped([["line", "text"]] + [[str(i), p[:5000]] for i, p in enumerate(paras, 1) if p.strip()])
+    return out
+
+def tables_from_pdf(data):
+    try: txt = subprocess.run(["pdftotext", "-layout", "-", "-"], input=data, capture_output=True, timeout=30, check=True).stdout[:20_000_000].decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError): raise ValueError("PDF needs the 'pdftotext' tool (poppler) installed, or the file is not a readable PDF")
+    rows = [["page", "line", "text"]]
+    for p, page in enumerate(txt.split("\f"), 1):
+        for n, line in enumerate((l for l in page.splitlines() if l.strip()), 1):
+            rows.append([str(p), str(n), line.strip()[:5000]])
+            if len(rows) > MAX_ROW_LOAD: break
+    return {"text": capped(rows)}
+
+def tables_from_json(data):
+    try: obj = json.loads(data.decode("utf-8-sig"))
+    except RecursionError: raise ValueError("JSON nested too deeply")
+    if isinstance(obj, dict):
+        lists = [v for v in obj.values() if isinstance(v, list) and v and isinstance(v[0], dict)]
+        obj = lists[0] if lists else [obj]
+    if not (isinstance(obj, list) and obj and isinstance(obj[0], dict)): raise ValueError("JSON must be a list of objects")
+    keys = {}                                  # dict keeps order, O(1) membership
+    for r in obj[:MAX_ROW_LOAD + 1]:
+        if not isinstance(r, dict): continue
+        for k in r:
+            if len(keys) >= MAX_COLS: break
+            keys.setdefault(k, None)
+    keys = list(keys)
+    cell = lambda v: json.dumps(v)[:5000] if isinstance(v, (dict, list)) else ("" if v is None else v)
+    rows = [[cell(r.get(k)) for k in keys] if isinstance(r, dict) else [""] * len(keys) for r in obj[:MAX_ROW_LOAD + 1]]
+    g = capped([[str(k) for k in keys]] + rows, rows_seen=len(obj) + 1)
+    return {"data": g}
+
+def convert(filename, data):
+    ext = os.path.splitext(filename.lower())[1]
+    if ext in (".csv", ".tsv", ".txt"): return {"": rows_from_csv(data)}
+    if ext == ".xlsx": return tables_from_xlsx(data)
+    if ext == ".docx": return tables_from_docx(data)
+    if ext == ".pdf": return tables_from_pdf(data)
+    if ext == ".json": return tables_from_json(data)
+    raise ValueError("Unsupported file type: " + (ext or "none"))
+
+def num(v):
+    s = str(v).replace(",", "").replace("$", "").strip()
+    if not s or "_" in s or len(s) > 40: return None
+    try: x = float(s)
+    except ValueError: return None
+    return x if math.isfinite(x) else None
+
+
+# ---------- analysis ----------
+DATE_RE = re.compile(r"^\d{4}-\d{2}(-\d{2})?([T ]\d{2}:\d{2}(:\d{2})?)?$")
+
+def analyse(grid, name):
+    if len(grid) < 2: raise ValueError("need a header row and at least one data row")
+    notes = [getattr(grid, "note", "").strip()] if getattr(grid, "note", "") else []
+    g = capped(grid); grid = g
+    if g.note and g.note.strip() not in notes: notes.append(g.note.strip())
+    names = []
+    for h in grid[0]: names.append(clean_name(h, names))
+    rows = [r + [""] * (len(names) - len(r)) for r in grid[1:]]
+    cols = []
+    if len(names) > 300: notes.append(f"{len(names)} columns found. Only the first 300 are profiled.")
+    for i, n in enumerate(names[:300]):
+        raw = [str(r[i]).strip() for r in rows]; vals = [v for v in raw if v != ""]
+        c = {"name": n, "n": len(rows), "missing": len(rows) - len(vals), "distinct": len(set(vals))}
+        if vals and all(num(v) is not None for v in vals): c["kind"] = "number"; c["vals"] = [num(v) for v in vals]; c["raw"] = [num(v) if v != "" else None for v in raw]
+        elif vals and all(DATE_RE.match(v) for v in vals): c["kind"] = "date"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
+        else: c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
+        cols.append(c)
+    dup = len(rows) - len({tuple(r) for r in rows})
+    return {"name": name, "rows": len(rows), "cols": cols, "dup": dup, "notes": notes}
+
+def quantile(s, q):
+    k = (len(s) - 1) * q; f = int(k); c = min(f + 1, len(s) - 1); return s[f] + (s[c] - s[f]) * (k - f)
+
+def numstats(c):
+    v = sorted(c["vals"]); q1, q3 = quantile(v, .25), quantile(v, .75); iqr = q3 - q1
+    out = [x for x in v if x < q1 - 1.5 * iqr or x > q3 + 1.5 * iqr] if iqr > 0 else []
+    return {"min": v[0], "max": v[-1], "mean": statistics.fmean(v), "median": statistics.median(v), "std": statistics.pstdev(v) if len(v) > 1 else 0, "outliers": len(out), "q1": q1, "q3": q3}
+
+def pearson(a, b):
+    pairs = [(x, y) for x, y in zip(a, b) if x is not None and y is not None]
+    if len(pairs) < 8: return None
+    xs, ys = zip(*pairs); mx, my = statistics.fmean(xs), statistics.fmean(ys)
+    sx = sum((x - mx) ** 2 for x in xs) ** .5; sy = sum((y - my) ** 2 for y in ys) ** .5
+    return None if sx == 0 or sy == 0 else sum((x - mx) * (y - my) for x, y in pairs) / (sx * sy)
+
+def fmt(x):
+    if x is None: return ""
+    if isinstance(x, float):
+        if abs(x) >= 1000: return f"{x:,.0f}"
+        return f"{x:,.2f}".rstrip("0").rstrip(".")
+    return f"{x:,}" if isinstance(x, int) else str(x)
+
+def trend(a):
+    """Monthly sum of the best measure over the first date column."""
+    d = next((c for c in a["cols"] if c["kind"] == "date"), None); ms = [c for c in a["cols"] if c["kind"] == "number" and c["distinct"] > 2]
+    if not d or not ms: return None
+    m = max(ms, key=lambda c: sum(1 for k in ("revenue", "sales", "amount", "total", "price", "cost") if k in c["name"]) * 1e9 + c["distinct"])
+    agg = {}
+    for dv, mv in zip(d["raw"], m["raw"]):
+        if dv and mv is not None: agg[dv[:7]] = agg.get(dv[:7], 0) + mv
+    return (d["name"], m["name"], sorted(agg.items())) if len(agg) >= 3 else None
+
+def findings(a):
+    f = []; n = a["rows"]
+    miss = [c for c in a["cols"] if c["missing"] / n > .2]
+    for c in miss: f.append(("warn", f"Column {c['name']} is {c['missing'] / n:.0%} empty. Treat any average of it with care."))
+    if a["dup"]: f.append(("warn", f"{a['dup']:,} row{'s' if a['dup'] != 1 else ''} ({a['dup'] / n:.1%}) {'are' if a['dup'] != 1 else 'is an'} exact duplicate{'s' if a['dup'] != 1 else ''}."))
+    for c in a["cols"]:
+        if c["distinct"] == 1 and c["n"] - c["missing"] > 0: f.append(("info", f"Column {c['name']} has one value for every row, so it carries no information."))
+        if c["kind"] == "number":
+            s = numstats(c)
+            if s["outliers"]: f.append(("info", f"{c['name']} has {s['outliers']:,} unusual value(s) outside the typical range ({fmt(s['q1'])} to {fmt(s['q3'])} is the middle half; max is {fmt(s['max'])})."))
+        if c["kind"] == "text" and 1 < c["distinct"] <= 30:
+            top = {}
+            for v in c["vals"]: top[v] = top.get(v, 0) + 1
+            k, v = max(top.items(), key=lambda kv: kv[1])
+            if v / len(c["vals"]) > .4: f.append(("info", f"{k} makes up {v / len(c['vals']):.0%} of {c['name']}."))
+    nums = [c for c in a["cols"] if c["kind"] == "number"][:20]; best = []   # correlations: first 20 numeric columns only
+    for i, x in enumerate(nums):
+        for y in nums[i + 1:]:
+            r = pearson(x["raw"], y["raw"])
+            if r is not None and abs(r) >= .6: best.append((abs(r), r, x["name"], y["name"]))
+    for _, r, x, y in sorted(best, reverse=True)[:3]: f.append(("info", f"{x} and {y} move {'together' if r > 0 else 'in opposite directions'} (correlation {r:.2f}). That shows they are linked, not that one causes the other."))
+    t = trend(a)
+    if t:
+        pts = t[2]; dcol = next(c for c in a["cols"] if c["name"] == t[0]); lastday = max(dcol["vals"]); partial = len(lastday) >= 10 and int(lastday[8:10]) < 28
+        full = pts[:-1] if partial and len(pts) > 3 else pts
+        hi = max(full, key=lambda p: p[1]); lo = min(full, key=lambda p: p[1]); first, last = full[0][1], full[-1][1]
+        msg = f"{t[1]} by month: highest in {hi[0]} ({fmt(hi[1])}), lowest in {lo[0]} ({fmt(lo[1])})."
+        if first: msg += f" First to last full month: {fmt(last - first)} ({(last - first) / first:+.0%})."
+        if full is not pts: msg += f" {pts[-1][0]} is left out of the comparison because the data stops on {lastday}."
+        f.append(("info", msg))
+    return f
+
+# ---------- rendering ----------
+E = html.escape
+def bars(items, w=520):
+    mx = max([v for _, v in items] + [1]); rh = 24; out = [f'<svg viewBox="0 0 {w} {len(items) * rh + 4}" width="100%" role="img" aria-label="bar chart">']
+    for i, (k, v) in enumerate(items):
+        bw = max(2, v / mx * (w - 230)); y = i * rh + 2
+        out.append(f'<text x="150" y="{y + 15}" text-anchor="end">{E(str(k)[:22])}</text><rect x="156" y="{y + 2}" width="{bw:.1f}" height="{rh - 8}" rx="3" class="bar"/><text x="{162 + bw:.1f}" y="{y + 15}">{E(fmt(v))}</text>')
+    return "".join(out) + "</svg>"
+
+def hist(vals, bins=12, w=520, h=120):
+    lo, hi = min(vals), max(vals)
+    if lo == hi: return ""
+    cnt = [0] * bins
+    for v in vals: cnt[min(bins - 1, int((v - lo) / (hi - lo) * bins))] += 1
+    mx = max(cnt); bw = (w - 20) / bins
+    out = [f'<svg viewBox="0 0 {w} {h + 22}" width="100%" role="img" aria-label="histogram">']
+    for i, c in enumerate(cnt): ch = c / mx * h; out.append(f'<rect x="{10 + i * bw:.1f}" y="{h - ch:.1f}" width="{bw - 2:.1f}" height="{ch:.1f}" rx="2" class="bar"><title>{c} rows</title></rect>')
+    return "".join(out) + f'<text x="10" y="{h + 16}">{E(fmt(lo))}</text><text x="{w - 10}" y="{h + 16}" text-anchor="end">{E(fmt(hi))}</text></svg>'
+
+def line(pts, w=700, h=170):
+    mx = max(v for _, v in pts) or 1; X = lambda i: 40 + i * (w - 90) / (len(pts) - 1); Y = lambda v: h - 8 - v / mx * (h - 30)
+    s = f'<svg viewBox="0 0 {w} {h + 24}" width="100%" role="img" aria-label="trend line"><polyline fill="none" class="ln" stroke-width="2.5" points="{" ".join(f"{X(i):.1f},{Y(v):.1f}" for i, (_, v) in enumerate(pts))}"/>'
+    for i, (k, v) in enumerate(pts):
+        s += f'<circle cx="{X(i):.1f}" cy="{Y(v):.1f}" r="3.5" class="dot"><title>{E(k)}: {E(fmt(v))}</title></circle>'
+        if len(pts) <= 14 or i % -(-len(pts) // 10) == 0: s += f'<text x="{X(i):.1f}" y="{h + 16}" text-anchor="middle">{E(k)}</text>'
+    return s + f'<text x="4" y="12">max {E(fmt(mx))}</text></svg>'
+
+CSS = """:root{--bg:#f6f7fb;--card:#fff;--ink:#1b2033;--mut:#6b7390;--line:#e3e6f0;--acc:#4f46e5;--warn:#92400e;--warnbg:#fef3c7}
+[data-theme=dark]{--bg:#0f1220;--card:#181c30;--ink:#e8ebf7;--mut:#98a0c0;--line:#2a3050;--acc:#8b87ff;--warn:#fcd34d;--warnbg:#3a2f12}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,Segoe UI,sans-serif}
+main{max-width:980px;margin:0 auto;padding:22px 16px}header{display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap}h1{margin:0;font-size:26px;letter-spacing:-.5px}h2{font-size:18px;margin:26px 0 10px}.sp{flex:1}
+.mut{color:var(--mut);font-size:13px}.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.kpi b{display:block;font-size:24px}.kpi span{color:var(--mut);font-size:13px}
+.f{padding:8px 12px;border-radius:10px;margin:6px 0;background:var(--card);border:1px solid var(--line)}.f.warn{background:var(--warnbg);color:var(--warn);border-color:transparent}
+.cols{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:12px}table{border-collapse:collapse;font-size:13px;width:100%}td,th{padding:3px 8px;border-bottom:1px solid var(--line);text-align:left}td.n{text-align:right}
+svg text{fill:var(--mut);font-size:11px}.bar{fill:var(--acc)}.ln{stroke:var(--acc)}.dot{fill:var(--acc)}.tag{font-size:11px;background:var(--line);padding:1px 8px;border-radius:99px;margin-left:6px}
+button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
+@media(max-width:560px){.cols{grid-template-columns:1fr}h1{font-size:21px}}
+@media print{body{background:#fff;color:#000}button{display:none}.card,.f{break-inside:avoid}[data-theme=dark]{--bg:#fff}}"""
+
+SCRIPT = "document.getElementById('th').addEventListener('click',function(){var r=document.documentElement;r.dataset.theme=r.dataset.theme==='dark'?'light':'dark'});document.getElementById('pr').addEventListener('click',function(){print()})"
+CSP_META = "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-" + base64.b64encode(hashlib.sha256(SCRIPT.encode()).digest()).decode() + "'"
+def render(a, title):
+    n = a["rows"]; F = findings(a); t = trend(a)
+    miss = sum(c["missing"] for c in a["cols"]); cells = n * len(a["cols"])
+    h = [f'<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="{CSP_META}"><title>{E(title)}</title><style>{CSS}</style></head><body><main>',
+         f'<header><div><h1>{E(title)}</h1><div class="mut">Source: {E(a["name"])} &middot; generated {datetime.date.today().isoformat()} by ReportKit</div></div><span class="sp"></span><button id="th">Light / dark</button><button id="pr">Print / PDF</button></header>']
+    h.append('<h2>At a glance</h2><div class="kpis">' + "".join(f'<div class="card kpi"><b>{E(v)}</b><span>{E(k)}</span></div>' for k, v in [("rows", fmt(n)), ("columns", fmt(len(a["cols"]))), ("empty cells", f"{miss / cells:.1%}"), ("duplicate rows", fmt(a["dup"]))]) + "</div>")
+    for note in a["notes"]: h.append(f'<div class="f warn">{E(note)}</div>')
+    h.append("<h2>Key findings</h2>" + ("".join(f'<div class="f {k}">{E(s)}</div>' for k, s in F) or '<div class="f">Nothing unusual found.</div>'))
+    if t: h.append(f'<h2>{E(t[1])} by month</h2><div class="card">{line(t[2])}</div>')
+    h.append('<h2>Columns</h2><div class="cols">')
+    for c in a["cols"]:
+        h.append(f'<div class="card"><b>{E(c["name"])}</b><span class="tag">{c["kind"]}</span><div class="mut">{c["n"] - c["missing"]:,} filled, {c["missing"]:,} empty, {c["distinct"]:,} distinct</div>')
+        if c["kind"] == "number" and c["vals"]:
+            s = numstats(c); h.append("<table>" + "".join(f"<tr><th>{k}</th><td class=n>{E(fmt(s[k]))}</td></tr>" for k in ("min", "median", "mean", "max", "std")) + "</table>" + hist(c["vals"]))
+        elif c["kind"] == "date" and c["vals"]: h.append(f'<div>{E(min(c["vals"]))} to {E(max(c["vals"]))}</div>')
+        elif c["vals"]:
+            top = {}
+            for v in c["vals"]: top[v] = top.get(v, 0) + 1
+            h.append(bars(sorted(top.items(), key=lambda kv: -kv[1])[:6]))
+        h.append("</div>")
+    h.append('</div><p class="mut">Everything is computed on this machine. Checks are automatic and simple: read them as prompts to look closer, not as verdicts.</p></main><script>' + SCRIPT + '</script></body></html>')
+    return "".join(h)
+
+def md(x): return re.sub(r"([\\`*_{}\[\]<>|#])", r"\\\1", str(x)).replace("\n", " ")
+def to_markdown(a, title):
+    out = [f"# {md(title)}", "", f"{a['rows']:,} rows, {len(a['cols'])} columns, {a['dup']:,} duplicate rows.", "", "## Key findings", ""] + [f"- {md(s)}" for _, s in findings(a)] + ["", "## Columns", "", "| column | type | empty | distinct |", "|---|---|---|---|"]
+    return "\n".join(out + [f"| {md(c['name'])} | {c['kind']} | {c['missing']} | {c['distinct']} |" for c in a["cols"]]) + "\n"
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Make a self-contained HTML report from a data file")
+    ap.add_argument("file"); ap.add_argument("-o", "--out", default=None); ap.add_argument("--title"); ap.add_argument("--sheet", help="sheet/table name when the file has several"); ap.add_argument("--md", action="store_true", help="also write a Markdown summary")
+    a = ap.parse_args(argv)
+    try:
+        if os.path.getsize(a.file) > 50 * 1024 * 1024: sys.exit("file larger than 50 MB")
+        tables = convert(os.path.basename(a.file), open(a.file, "rb").read())
+        if a.sheet and a.sheet not in tables: sys.exit("sheet not found. Available: " + ", ".join(k or "(default)" for k in tables))
+        key = a.sheet if a.sheet else next(iter(tables))
+        title = a.title or os.path.splitext(os.path.basename(a.file))[0].replace("_", " ").title() + " report"
+        res = analyse(tables[key], os.path.basename(a.file) + (f" / {key}" if key else ""))
+        out = a.out or os.path.splitext(a.file)[0] + "_report.html"
+        page = render(res, title); mdtext = to_markdown(res, title) if a.md else None
+    except (ValueError, OSError, KeyError, IndexError, StopIteration, csv.Error, zipfile.BadZipFile, RecursionError, MemoryError, json.JSONDecodeError, ET.ParseError) as e:
+        sys.exit(f"could not read this file: {str(e)[:150] or type(e).__name__}")
+    open(out, "w", encoding="utf-8").write(page); print("wrote", out)
+    if mdtext: open(os.path.splitext(out)[0] + ".md", "w", encoding="utf-8").write(mdtext); print("wrote", os.path.splitext(out)[0] + ".md")
+if __name__ == "__main__": main()
