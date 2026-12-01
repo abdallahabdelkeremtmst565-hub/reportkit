@@ -2,7 +2,16 @@
 
 Give it a data file, get one self-contained HTML report you can open, print to PDF or email. It checks data quality, draws the charts, and writes the findings in plain English. One Python file, no pip install, nothing leaves your machine. Headers in any alphabet are kept as written, and a first row that looks like data (a summary tab such as `Total,5000`) is kept as data under generated column names, with a note in the report.
 
-![Report, light](docs/01-report-light.svg)
+## Screenshots
+All screenshots use the synthetic sample data in `sample/`. No real or personal data.
+
+| Report, light | Report, dark |
+|---|---|
+| ![Report, light](docs/01-report-light.svg) | ![Report, dark](docs/02-report-dark.svg) |
+
+| Report on a phone | Fresh render, desktop (v0.3.6) | Fresh render, mobile (v0.3.6) |
+|---|---|---|
+| ![Report on a phone](docs/03-report-mobile.svg) | ![Generated report, desktop](docs/report-demo-desktop.svg) | ![Generated report, mobile](docs/report-demo-mobile.svg) |
 
 ```
 python3 reportkit.py sample/marketing.csv            # writes sample/marketing_report.html
