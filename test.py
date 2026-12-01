@@ -17,7 +17,7 @@ class T(unittest.TestCase):
     def test_partial_month_not_compared(self):
         body = "\n".join(f"2026-{m:02d}-{d:02d},{m*10}" for m in (1, 2, 3, 4) for d in ((1, 15, 28) if m < 4 else (1, 3)))
         a = r.analyse(grid("date,revenue\n" + body), "t"); txt = " ".join(s for _, s in r.findings(a))
-        self.assertIn("left out of the comparison", txt)
+        self.assertIn("Partial month left out: 2026-04", txt); self.assertIn("2026-01 to 2026-03", txt)
     def test_html_escapes_everything(self):
         a = r.analyse(grid('name,v\n"<script>alert(1)</script>",1\n"<img src=x onerror=alert(1)>",2\n'), "<b>evil</b>.csv")
         out = r.render(a, "<script>x</script>")
@@ -69,4 +69,96 @@ class T(unittest.TestCase):
         try: r.convert("b.xlsx", b.getvalue())
         except ValueError: pass
         self.assertLess(time.time() - t0, 20); self.assertLess(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 600)
+
+def make_pdf(lines):
+    """Smallest valid PDF with the given text lines (no libraries needed)."""
+    text = "BT /F1 12 Tf 72 720 Td 14 TL " + " ".join(f"({l}) Tj T*" for l in lines) + " ET"
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            f"<< /Length {len(text)} >>\nstream\n{text}\nendstream", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out = b"%PDF-1.4\n"; offs = []
+    for i, o in enumerate(objs, 1): offs.append(len(out)); out += f"{i} 0 obj\n{o}\nendobj\n".encode()
+    x = len(out); out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode() + b"".join(f"{o:010d} 00000 n \n".encode() for o in offs)
+    return out + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n".encode()
+
+HAVE_PDFTOTEXT = subprocess.run(["which", "pdftotext"], capture_output=True).returncode == 0
+class Release(unittest.TestCase):
+    def test_pally_case_dataset_ending_mid_month(self):
+        # Jan..Apr full, May only 3 days: used to look like a -90% collapse
+        body = "\n".join(f"2026-{m:02d}-{d:02d},{100 + d}" for m in (1, 2, 3, 4) for d in range(1, 28)) + "\n2026-05-01,101\n2026-05-02,102\n2026-05-03,103"
+        a = r.analyse(grid("date,revenue\n" + body), "t"); txt = " ".join(s for _, s in r.findings(a))
+        self.assertIn("Partial month left out: 2026-05", txt); self.assertNotIn("-90%", txt)
+        out = r.render(a, "t"); self.assertIn("partial month", out); self.assertIn("dot hollow", out)
+    def test_partial_first_month_also_flagged(self):
+        body = "\n".join(f"2026-01-{d:02d},{50 + d}" for d in range(20, 29)) + "\n" + "\n".join(f"2026-{m:02d}-{d:02d},{100 + d}" for m in (2, 3, 4) for d in range(1, 29))
+        a = r.analyse(grid("date,revenue\n" + body), "t"); txt = " ".join(s for _, s in r.findings(a))
+        self.assertIn("Partial month left out: 2026-01", txt); self.assertIn("2026-02 to 2026-04", txt)
+    def test_too_few_full_months_says_so(self):
+        body = "\n".join(f"2026-0{m}-{d:02d},{10 * m + d}" for m in (1, 2, 3) for d in (10, 11))
+        a = r.analyse(grid("date,revenue\n" + body), "t"); txt = " ".join(s for _, s in r.findings(a))
+        self.assertIn("fewer than two full months", txt)
+    def test_every_truncation_warns(self):
+        wide = (",".join(f"c{i}" for i in range(1001)) + "\n" + ",".join("1" for _ in range(1001))).encode()
+        self.assertIn("1000 columns", " ".join(r.analyse(r.convert("w.csv", wide)[""], "w")["notes"]))
+        exact = (",".join(f"c{i}" for i in range(1000)) + "\n" + ",".join("1" for _ in range(1000))).encode()
+        self.assertFalse([n for n in r.analyse(r.convert("w.csv", exact)[""], "w")["notes"] if "columns were loaded" in n])
+        long_cell = b"a,b\n" + b"x" * 6000 + b",1\n2,3\n"
+        self.assertIn("shortened", " ".join(r.analyse(r.convert("l.csv", long_cell)[""], "l")["notes"]))
+        keys = json.dumps([{f"k{i}": 1 for i in range(1100)}]).encode()
+        self.assertIn("distinct keys", " ".join(r.analyse(r.convert("k.json", keys)["data"], "k")["notes"]))
+        rows = b"a\n" + b"1\n" * 200005
+        self.assertIn("data rows were loaded", " ".join(r.analyse(r.convert("r.csv", rows)[""], "r")["notes"]))
+    def test_notes_reach_the_report_and_markdown(self):
+        wide = (",".join(f"c{i}" for i in range(1001)) + "\n" + ",".join("1" for _ in range(1001))).encode()
+        a = r.analyse(r.convert("w.csv", wide)[""], "w"); self.assertIn("1000 columns", r.render(a, "w"))
+    def test_input_byte_caps(self):
+        old = r.MAX_INPUT; r.MAX_INPUT = 1000
+        try:
+            for name in ("a.csv", "a.json", "a.pdf", "a.xlsx"):
+                with self.assertRaises(ValueError, msg=name): r.convert(name, b"x" * 2000)
+            with tempfile.TemporaryDirectory() as d:
+                p = os.path.join(d, "big.csv"); open(p, "wb").write(b"a\n" + b"1\n" * 1000)
+                res = subprocess.run([sys.executable, "-c", "import reportkit as r; r.MAX_INPUT=1000; r.main([%r])" % p], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 1); self.assertIn("larger than", res.stderr)
+        finally: r.MAX_INPUT = old
+    @unittest.skipUnless(HAVE_PDFTOTEXT, "pdftotext (poppler) not installed")
+    def test_pdf_text_extracted(self):
+        t = r.convert("a.pdf", make_pdf(["Hello report", "Second line"]))["text"]
+        self.assertEqual([row[2] for row in t[1:]], ["Hello report", "Second line"])
+    @unittest.skipUnless(HAVE_PDFTOTEXT, "pdftotext (poppler) not installed")
+    def test_pdf_output_is_capped_while_reading(self):
+        old = r.MAX_PDF_BYTES; r.MAX_PDF_BYTES = 200
+        try: t = r.convert("a.pdf", make_pdf([f"line number {i} with some padding text" for i in range(60)]))["text"]
+        finally: r.MAX_PDF_BYTES = old
+        self.assertIn("cut after", t.note); self.assertLess(len(t), 40)
+    @unittest.skipUnless(HAVE_PDFTOTEXT, "pdftotext (poppler) not installed")
+    def test_pdf_garbage_and_empty(self):
+        with self.assertRaises(ValueError): r.convert("a.pdf", b"not a pdf at all")
+    def test_pdf_without_poppler_gives_clear_error(self):
+        old = os.environ["PATH"]; os.environ["PATH"] = "/nonexistent"
+        try:
+            with self.assertRaises(ValueError) as cm: r.convert("a.pdf", make_pdf(["x"]))
+        finally: os.environ["PATH"] = old
+        self.assertIn("poppler", str(cm.exception))
+    def test_xlsx_spreadsheet_end_to_end(self):
+        try: import openpyxl
+        except ImportError: self.skipTest("openpyxl only builds the fixture")
+        wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Sales"; ws.append(["date", "region", "revenue"])
+        for m in range(1, 5):
+            for d in (1, 10, 20, 28): ws.append([f"2026-{m:02d}-{d:02d}", "N" if d % 2 else "S", m * 100 + d])
+        ws2 = wb.create_sheet("Other"); ws2.append(["a", "b"]); ws2.append([1, 2]); ws2.append([3, 4])
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "book.xlsx"); wb.save(p); out = os.path.join(d, "o.html")
+            r.main([p, "-o", out, "--sheet", "Sales", "--md"]); html_ = open(out).read()
+            self.assertIn("revenue by month", html_); self.assertIn("book.xlsx / Sales", html_)
+            with self.assertRaises(SystemExit): r.main([p, "-o", out, "--sheet", "Nope"])
+    def test_large_input_end_to_end(self):
+        import time
+        body = "\n".join(f"2026-{1 + i % 5:02d}-{1 + i % 28:02d},{['N','S','E','W'][i % 4]},{i % 97},{(i * 7) % 1000}" for i in range(150000))
+        t0 = time.time(); a = r.analyse(r.convert("big.csv", ("date,region,units,revenue\n" + body).encode())[""], "big"); out = r.render(a, "big")
+        self.assertLess(time.time() - t0, 60); self.assertIn("150,000", out)
+    def test_version_marker(self):
+        res = subprocess.run([sys.executable, "reportkit.py", "--version"], capture_output=True, text=True)
+        self.assertEqual(res.stdout.strip(), "reportkit " + r.__version__)
+        a = r.analyse(grid("a,b\n1,2\n3,4\n"), "t"); self.assertIn("ReportKit " + r.__version__, r.render(a, "t"))
 if __name__ == "__main__": unittest.main()
