@@ -5,11 +5,12 @@ Zero third-party dependencies (Python 3.10+). Ideas credited in NOTICE.md."""
 import base64, calendar, csv, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.11"
+__version__ = "0.3.13"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
 MAX_CELL_CHARS, MAX_PDF_BYTES = 5000, 20_000_000
+PDF_TIMEOUT = 30   # seconds pdftotext may run before it is stopped
 class Grid(list):
     """Rows of cells plus an optional human-readable note about truncation."""
     note = ""
@@ -45,14 +46,14 @@ def rows_from_csv(data):
         peek = [r for r in csv.reader(io.StringIO(text[:4096]), dialect) if any(c.strip() for c in r)][:50]
         if len(peek) > 1 and len(peek[0]) == 1 and all(len(r) == 2 and re.fullmatch(r"[+-]?[\d.]+", r[0].strip()) and re.fullmatch(r"[+-]?\d+", r[1].strip()) for r in peek[1:]):
             dialect = csv.excel(); dialect.delimiter = ";"   # the comma is a decimal mark (rate / 0,001 / 0,002), not a delimiter
-    old = csv.field_size_limit(1_000_000)
+    old = csv.field_size_limit(MAX_INPUT)   # a field can be as big as the file; the 5,000-char clip shortens it
     out = Grid(); seen = 0; width = None; wide = False; clipped = False
     try:
         for r in csv.reader(io.StringIO(text), dialect):
             if not any(c.strip() for c in r): continue
             seen += 1
             if len(r) > MAX_COLS: wide = True
-            if width is None: width = min(len(r), MAX_COLS) or 1
+            width = max(width or 1, min(len(r), MAX_COLS))   # running max width: a narrow header cannot bypass the cell cap
             if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width):
                 if any(len(c) > MAX_CELL_CHARS for c in r[:MAX_COLS]): clipped = True
                 out.append([c[:MAX_CELL_CHARS] for c in r[:MAX_COLS]])
@@ -293,7 +294,7 @@ def tables_from_pdf(data):
     try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)   # memory and CPU of the converter are bounded
     except OSError: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
     timed_out = []
-    timer = threading.Timer(30, lambda: (timed_out.append(1), p.kill())); timer.start()
+    timer = threading.Timer(PDF_TIMEOUT, lambda: (timed_out.append(1), p.kill())); timer.start()
     def feed():
         try: p.stdin.write(data)
         except (BrokenPipeError, OSError): pass
@@ -305,7 +306,9 @@ def tables_from_pdf(data):
     if cut: p.kill()
     p.wait(); timer.cancel()
     if p.returncode == 127: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
-    if p.returncode not in (0, None) and not cut and not raw: raise ValueError("could not read this PDF (is it encrypted or damaged?)")
+    if p.returncode not in (0, None) and not cut and not raw:
+        if timed_out: raise ValueError(f"pdftotext took longer than {PDF_TIMEOUT} s and was stopped before producing any text.")
+        raise ValueError("could not read this PDF (is it encrypted or damaged?)")
     txt = raw[:MAX_PDF_BYTES].decode("utf-8", "replace")
     rows = [["page", "line", "text"]]; clipped = False; stop = False
     for pg, page in enumerate(txt.split("\f"), 1):
@@ -316,7 +319,8 @@ def tables_from_pdf(data):
         if stop: break
     extra = []
     if cut: extra.append(f"PDF text was cut after {MAX_PDF_BYTES // 1_000_000} MB.")
-    if timed_out: extra.append("pdftotext took longer than 30 s and was stopped, so the text is partial.")
+    if timed_out: extra.append(f"pdftotext took longer than {PDF_TIMEOUT} s and was stopped, so the text is partial.")
+    elif p.returncode not in (0, None) and not cut: extra.append(f"pdftotext exited with an error (code {p.returncode}), so the text may be partial.")   # never present partial text as complete
     if stop: extra.append("PDF text was cut at the row limit.")
     if len(txt.strip()) == 0: extra.append("No text found. Scanned PDFs need OCR first.")
     return {"text": capped(rows, extra=" ".join(extra))}
@@ -360,53 +364,10 @@ def convert(filename, data):
     if ext == ".json": return tables_from_json(data)
     raise ValueError("Unsupported file type: " + (ext or "none"))
 
-def num(v):
-    """Parse a typed number. Handles both locales explicitly: 1,234.56 and 1.234,56 both work;
-    a lone comma is a thousands separator only in a full thousands pattern (1,234), else a decimal mark (1,56)."""
-    s = str(v).replace("$", "").strip()
-    if not s or "_" in s or len(s) > 40: return None
-    if "," in s:
-        if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")   # 1.234,56
-        elif re.fullmatch(r"[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")   # 1,234 or 1,234.5 (never 0-padded)
-        elif re.fullmatch(r"[+-]?\d+,\d+", s): s = s.replace(",", ".")                          # 1,56
-        else: s = s.replace(",", "")
-    try: x = float(s)
-    except ValueError: return None
-    return x if math.isfinite(x) else None
-
-def num_eu(v):
-    """num() with every comma read as a decimal mark: used when the column's locale is decimal-comma."""
-    s = str(v).replace("$", "").strip()
-    if not s or "_" in s or len(s) > 40: return None
-    if "," in s:
-        if "." in s and s.rindex(".") > s.rindex(","): s = s.replace(",", "")   # a US-shaped value stays US
-        else: s = s.replace(".", "").replace(",", ".")   # 0,001 / 1,25 / 1.234,56
-    try: x = float(s)
-    except ValueError: return None
-    return x if math.isfinite(x) else None
-
-def column_decimal_comma(vals):
-    """True when a column reads its commas as decimal marks: a value has both separators with the comma last (1.234,56),
-    or a comma group that cannot be a thousands group (1,25, 1234,56, 0,001: thousands groups are 3 digits and never 0-padded).
-    Ambiguous values like 0,001 follow the column."""
-    for v in vals:
-        s = str(v).strip()
-        if "," not in s: continue
-        if "." in s and s.rindex(",") > s.rindex("."): return True
-        if re.fullmatch(r"[+-]?\d+,\d+", s) and not re.fullmatch(r"[+-]?[1-9]\d{0,2},\d{3}", s): return True
-    return False
+# Number parsing is vendored from the shared numparse module (identical copy in DataLens, ReportKit, DiffSheet).
+from numparse import num, num_eu, column_decimal_comma, clean as _clean, ambiguous_comma, decimal_comma_shape
 
 INT_RE = re.compile(r"^[+-]?\d+$"); LEAD0_RE = re.compile(r"^[+-]?0\d")
-def _clean(v, decimal_comma=False):
-    """Canonicalize a typed number the same way num() parses it. With decimal_comma=True every comma is a decimal mark."""
-    s = str(v).replace("$", "").strip()
-    if "," in s:
-        if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")
-        elif decimal_comma: s = s.replace(".", "").replace(",", ".")
-        elif re.fullmatch(r"[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")
-        elif re.fullmatch(r"[+-]?\d+,\d+", s): s = s.replace(",", ".")
-        else: s = s.replace(",", "")
-    return s
 def _exact(v, decimal_comma=False):
     """int when the digits fit exactly (64-bit, no leading zeros), else float when 15 significant
     digits hold it exactly, else None - the caller keeps the column as text so no digit is rounded."""
@@ -464,15 +425,37 @@ def analyse(grid, name, decimal=None):
         raw = [str(r[i]).strip() for r in rows]; vals = [v for v in raw if v != ""]
         c = {"name": n, "n": len(rows), "missing": len(rows) - len(vals), "distinct": len(set(vals))}
         dc = True if decimal == "comma" else (False if decimal == "dot" else column_decimal_comma(vals))
-        if vals and all((num_eu if dc else num)(v) is not None for v in vals):
+        f = num_eu if dc else num
+        if vals and all(f(v) is not None for v in vals):
             if all(_exact(v, dc) is not None for v in vals):
                 c["kind"] = "number"; c["vals"] = [_exact(v, dc) for v in vals]; c["raw"] = [_exact(v, dc) if v != "" else None for v in raw]
                 if dc: notes.append(f"Column {n} uses a decimal comma: values like 1.234,56 were read as 1234.56. Check they are right." + (" (forced by --decimal comma)" if decimal == "comma" else ""))
+                amb_t = sum(1 for v in vals if ambiguous_comma(v))
+                amb_d = sum(1 for v in vals if decimal_comma_shape(v))
+                if dc:
+                    if amb_t: notes.append(f'Column {n}: {amb_t:,} value(s) like "1,234" were read with the comma as a decimal mark (1,234 = 1.234). If they are thousands, re-run with --decimal dot.')
+                else:
+                    if amb_t: notes.append(f'Column {n}: values like "1,234" are ambiguous; they were read as thousands (1,234 = 1234). If the comma is a decimal mark, re-run with --decimal comma.')
+                    if amb_d: notes.append(f'Column {n}: values like "1,25" are not valid thousands groups, so the comma was read as a decimal mark (1,25 = 1.25). Check they are right.')
             else:
                 c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
                 notes.append(f"Column {n} is kept as text to preserve its exact digits (a number type would round them).")
         elif vals and all(is_date(v) for v in vals): c["kind"] = "date"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
-        else: c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
+        else:
+            c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
+            if vals:
+                bad = [v for v in vals if f(v) is None]
+                if len(bad) < len(vals):   # some values parse as numbers, some do not: a mixed column
+                    s = str(bad[0]).strip()
+                    if re.fullmatch(r"[+-]?[\d.]+[eE]-\d+", s): w = f'"{s}" is smaller than a float can hold (it would read as zero)'
+                    elif "," in s: w = f'"{s}" has commas that fit no known number pattern'
+                    else: w = f'"{s}" is not a number'
+                    notes.append(f"Column {n} mixes numbers and other values ({w}); it is kept as text so nothing is misread.")
+                else:   # nothing parses: warn only when every value looks like a number that failed
+                    under = [v for v in vals if re.fullmatch(r"[+-]?[\d.]+[eE]-\d+", str(v).strip())]
+                    malc = [v for v in vals if "," in str(v)]
+                    if under and len(under) == len(vals): notes.append(f'Column {n} is kept as text: values like "{str(under[0]).strip()}" are smaller than a float can hold (they would read as zero).')
+                    elif malc and len(malc) == len(vals): notes.append(f'Column {n} is kept as text: values like "{str(malc[0]).strip()}" have commas that fit no known number pattern.')
         if c["kind"] == "number":
             try: math.fsum(c["vals"])
             except OverflowError: notes.append(f"Column {n} has values so large that their total cannot be held in a float: sums may show as inf. The mean is still exact.")
@@ -481,7 +464,13 @@ def analyse(grid, name, decimal=None):
     return {"name": name, "rows": len(rows), "cols": cols, "dup": dup, "notes": notes}
 
 def quantile(s, q):
-    k = (len(s) - 1) * q; f = int(k); c = min(f + 1, len(s) - 1); return s[f] + (s[c] - s[f]) * (k - f)
+    k = (len(s) - 1) * q; f = int(k); c = min(f + 1, len(s) - 1); t = k - f
+    return s[f] * (1 - t) + s[c] * t   # weighted form: s[f] + (s[c] - s[f]) * t can overflow when neighbors straddle +/-1e308
+
+def _median(v):
+    """Median without statistics.median's (a + b) / 2: that sum overflows to inf for even counts near 1e308."""
+    n = len(v); m = n // 2
+    return v[m] if n % 2 else v[m - 1] / 2 + v[m] / 2
 
 def _mean(v):
     """Fast fmean; falls back to exact rational arithmetic when values are so large that fsum overflows."""
@@ -500,7 +489,7 @@ def _pstdev(v):
 def numstats(c):
     v = sorted(c["vals"]); q1, q3 = quantile(v, .25), quantile(v, .75); iqr = q3 - q1
     out = [x for x in v if x < q1 - 1.5 * iqr or x > q3 + 1.5 * iqr] if iqr > 0 else []
-    return {"min": v[0], "max": v[-1], "mean": _mean(v), "median": statistics.median(v), "std": _pstdev(v) if len(v) > 1 else 0, "outliers": len(out), "q1": q1, "q3": q3}
+    return {"min": v[0], "max": v[-1], "mean": _mean(v), "median": _median(v), "std": _pstdev(v) if len(v) > 1 else 0, "outliers": len(out), "q1": q1, "q3": q3}
 
 def pearson(a, b):
     pairs = [(x, y) for x, y in zip(a, b) if x is not None and y is not None]
