@@ -348,10 +348,10 @@ class HugeValueTests(unittest.TestCase):
         self.assertEqual(r.numstats(a["cols"][0])["mean"], 9e307)
         self.assertIn("9e+307", out)
         self.assertTrue(any("cannot be held in a float" in n for n in a["notes"]))
-    def test_mixed_sign_huge_std_is_inf_not_crash(self):
+    def test_mixed_sign_huge_std_is_exact_on_every_python(self):
         a = r.analyse(grid("a\n9e307\n-9e307\n"), "t")
-        self.assertEqual(r.numstats(a["cols"][0])["std"], float("inf"))
-        self.assertIn("inf", r.render(a, "t"))
+        self.assertEqual(r.numstats(a["cols"][0])["std"], 9e307)   # the true std fits a float; 3.13 computes it directly, older versions via rescaling
+        self.assertIn("9e+307", r.render(a, "t"))
     def test_trend_with_overflowing_totals_builds(self):
         body = "date,x\n2026-01-01,9e307\n2026-02-01,9e307\n2026-03-01,9e307\n2026-01-15,1\n2026-02-15,2\n2026-03-15,3\n"
         out = r.render(r.analyse(grid(body), "t"), "t")
