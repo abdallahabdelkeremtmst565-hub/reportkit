@@ -5,7 +5,7 @@ Zero third-party dependencies (Python 3.10+). Ideas credited in NOTICE.md."""
 import base64, calendar, csv, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.10"
+__version__ = "0.3.11"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -442,7 +442,9 @@ def is_date(v):
     if len(v) >= 10 and not 1 <= int(v[8:10]) <= calendar.monthrange(y, m)[1]: return False
     return True
 
-def analyse(grid, name):
+def analyse(grid, name, decimal=None):
+    """decimal: None/"auto" detects a decimal-comma locale per column, "comma" forces every comma to be a
+    decimal mark, "dot" forces standard parsing (commas are thousands separators where they fit)."""
     if len(grid) < 1: raise ValueError("empty file")
     notes = [getattr(grid, "note", "").strip()] if getattr(grid, "note", "") else []
     g = capped(grid); grid = g
@@ -461,11 +463,11 @@ def analyse(grid, name):
     for i, n in enumerate(names[:300]):
         raw = [str(r[i]).strip() for r in rows]; vals = [v for v in raw if v != ""]
         c = {"name": n, "n": len(rows), "missing": len(rows) - len(vals), "distinct": len(set(vals))}
-        dc = column_decimal_comma(vals)
+        dc = True if decimal == "comma" else (False if decimal == "dot" else column_decimal_comma(vals))
         if vals and all((num_eu if dc else num)(v) is not None for v in vals):
             if all(_exact(v, dc) is not None for v in vals):
                 c["kind"] = "number"; c["vals"] = [_exact(v, dc) for v in vals]; c["raw"] = [_exact(v, dc) if v != "" else None for v in raw]
-                if dc: notes.append(f"Column {n} uses a decimal comma: values like 1.234,56 were read as 1234.56. Check they are right.")
+                if dc: notes.append(f"Column {n} uses a decimal comma: values like 1.234,56 were read as 1234.56. Check they are right." + (" (forced by --decimal comma)" if decimal == "comma" else ""))
             else:
                 c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
                 notes.append(f"Column {n} is kept as text to preserve its exact digits (a number type would round them).")
@@ -671,6 +673,7 @@ def to_markdown(a, title):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Make a self-contained HTML report from a data file")
     ap.add_argument("--version", action="version", version="reportkit " + __version__); ap.add_argument("file"); ap.add_argument("-o", "--out", default=None); ap.add_argument("--title"); ap.add_argument("--sheet", help="sheet/table name when the file has several"); ap.add_argument("--md", action="store_true", help="also write a Markdown summary"); ap.add_argument("--date", help="date column for the monthly chart"); ap.add_argument("--measure", help="number column for the monthly chart"); ap.add_argument("--agg", choices=["sum", "mean", "max", "min", "count"], help="monthly aggregation (default: sum)")
+    ap.add_argument("--decimal", choices=["auto", "comma", "dot"], default="auto", help="decimal separator for number parsing: auto-detect per column (default), force comma, or force dot")
     a = ap.parse_args(argv)
     try:
         with open(a.file, "rb") as fh: raw = fh.read(MAX_INPUT + 1)   # never read more than the cap
@@ -679,7 +682,7 @@ def main(argv=None):
         if a.sheet and a.sheet not in tables: sys.exit("sheet not found. Available: " + ", ".join(k or "(default)" for k in tables))
         key = a.sheet if a.sheet else next(iter(tables))
         title = a.title or os.path.splitext(os.path.basename(a.file))[0].replace("_", " ").title() + " report"
-        res = analyse(tables[key], os.path.basename(a.file) + (f" / {key}" if key else ""))
+        res = analyse(tables[key], os.path.basename(a.file) + (f" / {key}" if key else ""), decimal=None if a.decimal == "auto" else a.decimal)
         if a.date or a.measure or a.agg:
             kinds = {c["name"]: c["kind"] for c in res["cols"]}
             if a.date and kinds.get(a.date) != "date": sys.exit(f'no date column named "{a.date}". Columns: ' + ", ".join(f"{k} ({v})" for k, v in kinds.items()))
