@@ -5,7 +5,7 @@ Zero third-party dependencies (Python 3.10+). Ideas credited in NOTICE.md."""
 import base64, calendar, csv, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.9"
+__version__ = "0.3.10"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -487,9 +487,13 @@ def _mean(v):
     except OverflowError: return statistics.mean(v)
 
 def _pstdev(v):
-    """pstdev, but a spread that cannot be held in a float shows as inf instead of crashing the report."""
+    """pstdev with a rescaling fallback: on older Pythons the squared intermediates overflow for values
+    like 9e307 even though the true std fits a float (std of finite values never exceeds half their range),
+    so divide by the largest magnitude, compute, and scale back. Same answer on every Python version."""
     try: return statistics.pstdev(v)
-    except OverflowError: return float("inf")
+    except OverflowError:
+        m = max(abs(x) for x in v)
+        return statistics.pstdev([x / m for x in v]) * m if m else 0
 
 def numstats(c):
     v = sorted(c["vals"]); q1, q3 = quantile(v, .25), quantile(v, .75); iqr = q3 - q1
