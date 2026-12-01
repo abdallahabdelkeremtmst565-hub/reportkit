@@ -46,7 +46,7 @@ Every cut is reported in a yellow box at the top of the report (and nothing is c
 ## Tests
 
 ```
-python3 test.py     # 33 checks: large input, spreadsheet, PDF (generated in the test), partial months, every truncation warning, byte caps
+python3 test.py     # 34 checks: large input, spreadsheet, PDF (generated in the test), partial months, every truncation warning, byte caps
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same tests on Python 3.9, 3.10 and 3.12 with poppler installed, so the PDF tests really run there. Locally the PDF tests are skipped when `pdftotext` is missing.
