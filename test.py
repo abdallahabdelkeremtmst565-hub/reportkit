@@ -82,6 +82,28 @@ def make_pdf(lines):
     return out + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n".encode()
 
 HAVE_PDFTOTEXT = subprocess.run(["which", "pdftotext"], capture_output=True).returncode == 0
+class Headers(unittest.TestCase):
+    def test_arabic_headers_kept(self):
+        a = r.analyse(grid("البند,المبلغ\nقهوة,15\nغداء,60\n"), "t")
+        self.assertEqual([c["name"] for c in a["cols"]], ["البند", "المبلغ"])
+        self.assertEqual(a["cols"][1]["kind"], "number")
+    def test_summary_tab_first_row_is_data(self):
+        a = r.analyse(grid("Total,5000\nAverage,200\n"), "t")
+        self.assertEqual([c["name"] for c in a["cols"]], ["col_1", "col_2"])
+        self.assertEqual(a["rows"], 2)
+        self.assertTrue(any("col_1" in n for n in a["notes"]))
+
+class Dates(unittest.TestCase):
+    def test_invalid_month_or_day_is_text_not_a_crash(self):
+        for bad in ("2026-16-01", "2026-00-10", "2026-02-30", "2026-13"):
+            a = r.analyse([["d", "v"], [bad, "1"], ["2026-01-05", "2"], ["2026-02-05", "3"]], "t")
+            self.assertEqual(a["cols"][0]["kind"], "text", bad); r.render(a, "t")
+        a = r.analyse([["d", "v"], ["2026-01-05", "1"], ["2026-02-05", "2"], ["2026-03-05", "4"]], "t"); self.assertEqual(a["cols"][0]["kind"], "date")
+    def test_cli_with_invalid_dates_exits_cleanly(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.csv"); open(p, "w").write("d,v\n2026-16-01,1\n2026-01-01,2\n2026-02-01,5\n")
+            res = subprocess.run([sys.executable, "reportkit.py", p], capture_output=True, text=True); self.assertEqual(res.returncode, 0, res.stderr)
+
 class Release(unittest.TestCase):
     def test_pally_case_dataset_ending_mid_month(self):
         # Jan..Apr full, May only 3 days: used to look like a -90% collapse
