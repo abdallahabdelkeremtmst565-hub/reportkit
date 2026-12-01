@@ -1,5 +1,5 @@
 import io, json, math, os, subprocess, sys, tempfile, unittest, zipfile
-import reportkit as r
+import reportkit as r; from reportkit import analyse, rows_from_csv
 
 def grid(text): return r.convert("t.csv", text.encode())[""]
 class T(unittest.TestCase):
@@ -40,10 +40,10 @@ class T(unittest.TestCase):
         z.writestr("word/document.xml", f"<w:document {W}><w:body><w:tbl>{row('k','v')}{row('a','1')}{row('b','2')}</w:tbl></w:body></w:document>"); z.close()
         t = r.convert("r.docx", b.getvalue()); self.assertIn("table_1", t)
     def test_exact_numbers_preserved(self):
-        a = r.analyse(grid("id,zip,dec\n9007199254740993,00123,0.12345678901234567890\n9007199254740995,00456,0.5\n"), "t")
+        a = r.analyse(grid("id,zip,dec\n123456789012345,00123,0.12345678901234567890\n123456789012346,00456,0.5\n"), "t")
         kinds = {c["name"]: c["kind"] for c in a["cols"]}
-        self.assertEqual(kinds, {"id": "number", "zip": "text", "dec": "text"})
-        idc = a["cols"][0]; self.assertEqual((min(idc["vals"]), max(idc["vals"])), (9007199254740993, 9007199254740995))
+        self.assertEqual(kinds, {"id": "number", "zip": "text", "dec": "text"})   # bare ints up to 15 significant digits stay exact numbers
+        idc = a["cols"][0]; self.assertEqual((min(idc["vals"]), max(idc["vals"])), (123456789012345, 123456789012346))
         self.assertTrue(any("kept as text" in n for n in a["notes"]))
         self.assertEqual(r.fmt(1234.567), "1,234.567")   # decimals survive above 1,000
         self.assertEqual(r.fmt(9007199254740993), "9,007,199,254,740,993")
@@ -520,4 +520,34 @@ class LocaleOptionTests(unittest.TestCase):
         finally: subprocess.Popen, threading.Timer = oldp, oldt
         out = r.render(r.analyse(g["text"], "x.pdf"), "x")
         self.assertIn("partial", out); self.assertIn("pdftotext took longer", out)   # the warning reaches the report, not just the log
+class FloatNoiseTyping(unittest.TestCase):
+    """Columns with float-noise tails (1714.5000000000002) are numbers; genuine long digits stay text, named."""
+    def test_float_noise_column_is_numeric(self):
+        a = analyse(rows_from_csv(b"item,total\na,1714.5000000000002\nb,2.5\n"), "t")
+        self.assertEqual(a["cols"][1]["kind"], "number")
+        self.assertEqual(a["cols"][1]["vals"][0], 1714.5000000000002)
+    def test_exact_float_repr_is_numeric(self):
+        a = analyse(rows_from_csv(b"item,total\na,0.30000000000000004\nb,0.1\n"), "t")
+        self.assertEqual(a["cols"][1]["kind"], "number")
+    def test_genuine_long_digits_stay_text_and_are_named(self):
+        a = analyse(rows_from_csv(b"item,total\na,1234567890123456789.5\nb,2.5\n"), "t")
+        self.assertEqual(a["cols"][1]["kind"], "text")
+        self.assertTrue(any('1234567890123456789.5' in n for n in a["notes"]))
+    def test_lone_and_mixed_cr_endings_load(self):
+        for blob in (b"a,b\r1,2\r3,4", b"a,b\r\n1,2\r3,4\n5,6"):
+            a = analyse(rows_from_csv(blob), "t")
+            self.assertEqual(a["cols"][1]["vals"], [2.0, 4.0] if b"5,6" not in blob else [2.0, 4.0, 6.0])
+
+
+
+    def test_bare_long_integer_ids_stay_text(self):
+        # Cyber PoC: 10000000000000001 / 10000000000000002 are identifiers, not measurements - typed as
+        # numbers their "mean" is 1e16 and meaningless. Bare long integers are never float noise: the
+        # tolerance is only for decimal-point/exponent shapes like 1714.5000000000002.
+        a = r.analyse(grid("acct\n10000000000000001\n10000000000000002\n"), "t")
+        self.assertEqual(a["cols"][0]["kind"], "text")
+        self.assertTrue(any("kept as text" in n and "10000000000000001" in n for n in a["notes"]))   # names the offending value
+        a = r.analyse(grid("v\n1714.5000000000002\n1714.5\n"), "t")
+        self.assertEqual(a["cols"][0]["kind"], "number")   # float-noise shape (decimal point) still tolerated
+        self.assertEqual(a["cols"][0]["vals"], [1714.5000000000002, 1714.5])
 if __name__ == "__main__": unittest.main()
