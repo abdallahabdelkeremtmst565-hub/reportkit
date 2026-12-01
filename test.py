@@ -395,4 +395,64 @@ class DisclosureTests(unittest.TestCase):
         self.assertNotEqual(r.fmt(0.0000123), "0")
         a = r.analyse(grid("x\n0.0000123\n0.0000456\n"), "t")
         self.assertEqual(a["cols"][0]["vals"], [0.0000123, 0.0000456])   # values keep full precision
+class LocaleOptionTests(unittest.TestCase):
+    def test_locale_auto_thousands_vs_decimal(self):
+        a = r.analyse(grid("n\n1,234\n2,345\n"), "t")
+        self.assertEqual(a["cols"][0]["vals"], [1234, 2345])   # clean thousands groups stay thousands
+        self.assertFalse(any("decimal comma" in n for n in a["notes"]))
+        a = r.analyse(grid("n\n1,25\n2,50\n"), "t")
+        self.assertEqual(a["cols"][0]["vals"], [1.25, 2.5])   # non-thousands comma groups are decimals
+        self.assertTrue(any("decimal comma" in n for n in a["notes"]))
+    def test_decimal_comma_forces_the_reading(self):
+        a = r.analyse(grid("n\n1,234\n2,345\n"), "t", decimal="comma")
+        self.assertEqual(a["cols"][0]["vals"], [1.234, 2.345])   # the user said EU: 1,234 is one point two three four
+        self.assertTrue(any("forced by --decimal comma" in n for n in a["notes"]))
+    def test_decimal_dot_keeps_standard_parsing(self):
+        a = r.analyse(grid("n\n1,234\n2,345\n"), "t", decimal="dot")
+        self.assertEqual(a["cols"][0]["vals"], [1234, 2345])
+    def test_cli_decimal_comma(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "eu.csv"); open(p, "w").write("n\n1,234\n2,345\n9,876\n")
+            subprocess.run([sys.executable, "reportkit.py", p, "--decimal", "comma"], check=True, capture_output=True)
+            out = open(os.path.join(d, "eu_report.html")).read()
+            self.assertIn("9.876", out); self.assertIn("forced by --decimal comma", out)
+    def test_timed_out_pdf_is_loud(self):
+        import threading
+        class FakePipe:
+            def write(self, b): pass
+            def close(self): pass
+        class FakeP:
+            def __init__(self, *a, **k): self.stdin = FakePipe(); self.stdout = self; self.returncode = -9
+            def read(self, n=-1): return b""
+            def kill(self): pass
+            def wait(self): self.returncode = -9; return -9
+        class FireNow:
+            def __init__(s, sec, fn): s.fn = fn
+            def start(s): s.fn()
+            def cancel(s): pass
+        oldp, oldt = subprocess.Popen, threading.Timer
+        subprocess.Popen, threading.Timer = FakeP, FireNow
+        try:
+            with self.assertRaises(ValueError): r.convert("x.pdf", b"%PDF-1.4 fake")   # no text out of a timed-out conversion: fail, never an empty report
+        finally: subprocess.Popen, threading.Timer = oldp, oldt
+    def test_timed_out_pdf_partial_text_is_labeled_in_the_report(self):
+        import threading
+        class FakePipe:
+            def write(self, b): pass
+            def close(self): pass
+        class FakeP:
+            def __init__(self, *a, **k): self.stdin = FakePipe(); self.stdout = self; self.returncode = -9
+            def read(self, n=-1): return b"partial text here"
+            def kill(self): pass
+            def wait(self): self.returncode = -9; return -9
+        class FireNow:
+            def __init__(s, sec, fn): s.fn = fn
+            def start(s): s.fn()
+            def cancel(s): pass
+        oldp, oldt = subprocess.Popen, threading.Timer
+        subprocess.Popen, threading.Timer = FakeP, FireNow
+        try: g = r.convert("x.pdf", b"%PDF-1.4 fake")
+        finally: subprocess.Popen, threading.Timer = oldp, oldt
+        out = r.render(r.analyse(g["text"], "x.pdf"), "x")
+        self.assertIn("partial", out); self.assertIn("pdftotext took longer", out)   # the warning reaches the report, not just the log
 if __name__ == "__main__": unittest.main()
