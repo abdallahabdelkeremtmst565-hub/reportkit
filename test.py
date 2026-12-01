@@ -39,6 +39,60 @@ class T(unittest.TestCase):
         c = lambda t: f"<w:tc><w:p><w:r><w:t>{t}</w:t></w:r></w:p></w:tc>"; row = lambda *x: "<w:tr>" + "".join(c(i) for i in x) + "</w:tr>"
         z.writestr("word/document.xml", f"<w:document {W}><w:body><w:tbl>{row('k','v')}{row('a','1')}{row('b','2')}</w:tbl></w:body></w:document>"); z.close()
         t = r.convert("r.docx", b.getvalue()); self.assertIn("table_1", t)
+    def test_exact_numbers_preserved(self):
+        a = r.analyse(grid("id,zip,dec\n9007199254740993,00123,0.12345678901234567890\n9007199254740995,00456,0.5\n"), "t")
+        kinds = {c["name"]: c["kind"] for c in a["cols"]}
+        self.assertEqual(kinds, {"id": "number", "zip": "text", "dec": "text"})
+        idc = a["cols"][0]; self.assertEqual((min(idc["vals"]), max(idc["vals"])), (9007199254740993, 9007199254740995))
+        self.assertTrue(any("kept as text" in n for n in a["notes"]))
+        self.assertEqual(r.fmt(1234.567), "1,234.567")   # decimals survive above 1,000
+        self.assertEqual(r.fmt(9007199254740993), "9,007,199,254,740,993")
+    def test_monthly_choices(self):
+        body = "\n".join(f"2026-{m:02d}-{d:02d},{m*10}" for m in (1, 2, 3) for d in (1, 15))
+        a = r.analyse(grid("date,revenue\n" + body + "\n"), "t")
+        a["trend_opts"] = (None, None, "count")
+        t = r.trend(a); self.assertEqual((t[1], t[2]), ("rows", "count"))
+        self.assertEqual({p[0]: p[1] for p in t[4]}, {"2026-01": 2, "2026-02": 2, "2026-03": 2})
+        a["trend_opts"] = ("date", "revenue", "mean")
+        t = r.trend(a); self.assertEqual(t[2], "mean"); self.assertFalse(t[3])
+        txt = " ".join(s for _, s in r.findings(a)); self.assertNotIn("guessed", txt)
+        a.pop("trend_opts"); txt = " ".join(s for _, s in r.findings(a)); self.assertIn("guessed", txt)   # says so when it guesses
+    def test_markdown_has_import_notes(self):
+        a = r.analyse(grid("zip\n00123\n00456\n"), "t")
+        out = r.to_markdown(a, "t"); self.assertIn("## Import notes", out); self.assertIn("kept as text", out)
+    def test_docx_nested_table_stays_in_cell(self):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w"); W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        inner = "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        doc = f"<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>h1</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r>{inner}</w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>outside</w:t></w:r></w:p></w:body></w:document>"
+        z.writestr("word/document.xml", doc); z.close()
+        t = r.convert("n.docx", b.getvalue())
+        self.assertEqual(len(t["table_1"]), 2)   # header + one row; the nested row is not a separate row
+        self.assertEqual(t["table_1"][1][0], "ax")   # nested table text stays inside its cell
+        self.assertEqual([row[1] for row in t["text"][1:]], ["outside"])   # cell text is not duplicated into the text grid
+    def test_docx_many_runs_fast(self):
+        import time
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED); W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        runs = "<w:r><w:t>a</w:t></w:r>" * 400_000   # many tiny text runs: must stay linear, not O(n^2)
+        z.writestr("word/document.xml", f"<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>h</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p>{runs}</w:p></w:tc></w:tr></w:tbl></w:body></w:document>"); z.close()
+        t0 = time.time(); r.convert("runs.docx", b.getvalue()); self.assertLess(time.time() - t0, 2)
+    def test_docx_nested_table_then_more_cells(self):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w"); W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        inner = "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        cell = lambda t: f"<w:tc><w:p><w:r><w:t>{t}</w:t></w:r></w:p></w:tc>"
+        doc = (f"<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p>{inner}</w:tc>{cell('b')}</w:tr>"
+               f"<w:tr>{cell('c')}{cell('d')}</w:tr></w:tbl></w:body></w:document>")
+        z.writestr("word/document.xml", doc); z.close()
+        t = r.convert("n2.docx", b.getvalue())
+        self.assertEqual(t["table_1"][0], ["ax", "b"])   # the nested table does not crash the row or swallow the next cell
+        self.assertEqual(t["table_1"][1], ["c", "d"])
+    def test_xlsx_many_text_runs_fast(self):
+        import time
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
+        runs = "<t>a</t>" * 400_000
+        z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is>' + runs + '</is></c></row></sheetData></worksheet>')
+        z.close(); t0 = time.time(); r.convert("fast.xlsx", b.getvalue()); self.assertLess(time.time() - t0, 2)
     def test_dtd_rejected(self):
         b = io.BytesIO(); z = zipfile.ZipFile(b, "w"); z.writestr("word/document.xml", '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><x>&a;</x>'); z.close()
         with self.assertRaises(ValueError): r.convert("x.docx", b.getvalue())
@@ -179,6 +233,34 @@ class Release(unittest.TestCase):
             r.main([p, "-o", out, "--sheet", "Sales", "--md"]); html_ = open(out).read()
             self.assertIn("revenue by month", html_); self.assertIn("book.xlsx / Sales", html_)
             with self.assertRaises(SystemExit): r.main([p, "-o", out, "--sheet", "Nope"])
+    def test_cli_measure_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.csv"); open(p, "w").write("date,revenue\n2026-01-01,1\n2026-02-01,2\n2026-03-01,3\n")
+            with self.assertRaises(SystemExit): r.main([p, "-o", os.path.join(d, "o.html"), "--measure", "nope"])
+            r.main([p, "-o", os.path.join(d, "o.html"), "--measure", "revenue", "--agg", "mean"])
+            self.assertIn("revenue by month (mean)", open(os.path.join(d, "o.html")).read())
+    def test_xlsx_date_cells_become_iso(self):
+        try: import openpyxl
+        except ImportError: self.skipTest("openpyxl only builds the fixture")
+        import datetime as dt
+        wb = openpyxl.Workbook(); ws = wb.active
+        ws.append(["date", "n"]); ws.append([dt.date(2026, 1, 1), 5]); ws.append([dt.date(2026, 2, 1), 6])
+        bio = io.BytesIO(); wb.save(bio)
+        grids = r.convert("b.xlsx", bio.getvalue()); a = r.analyse(next(iter(grids.values())), "t")
+        self.assertEqual(a["cols"][0]["kind"], "date")
+        self.assertEqual(a["cols"][0]["vals"], ["2026-01-01", "2026-02-01"])
+    def test_xlsx_huge_format_code_is_fast(self):
+        import time as _t
+        evil = "[" * 1_000_000 + "m"   # quadratic-regex bait: 1 MB of brackets, no closing one
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED)
+        z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row><row r="2"><c r="A2" s="0"><v>5</v></c></row></sheetData></worksheet>')
+        z.writestr("xl/styles.xml", '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="' + evil + '"/></numFmts><cellXfs count="1"><xf numFmtId="164"/></cellXfs></styleSheet>')
+        z.close()
+        t0 = _t.time(); grids = r.convert("evil.xlsx", b.getvalue()); a = r.analyse(next(iter(grids.values())), "t")
+        self.assertLess(_t.time() - t0, 1)
+        self.assertEqual(a["cols"][0]["kind"], "number")
     def test_large_input_end_to_end(self):
         import time
         body = "\n".join(f"2026-{1 + i % 5:02d}-{1 + i % 28:02d},{['N','S','E','W'][i % 4]},{i % 97},{(i * 7) % 1000}" for i in range(150000))
