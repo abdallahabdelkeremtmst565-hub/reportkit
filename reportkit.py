@@ -2,10 +2,10 @@
 """ReportKit: turn a data file (CSV, Excel, Word tables, JSON, PDF text) into one self-contained,
 printable HTML report with data-quality checks, charts and plain-English findings.
 Zero third-party dependencies (Python 3.10+). Ideas credited in NOTICE.md."""
-import base64, calendar, csv, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
+import base64, calendar, csv, decimal, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.13"
+__version__ = "0.3.15"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -40,6 +40,7 @@ def capped(grid, rows_seen=None, extra=""):
 def rows_from_csv(data):
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     text = data.decode("utf-8-sig", "replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")   # lone-\r and mixed endings: csv.reader only handles \n
     try: dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error: dialect = csv.excel
     if dialect.delimiter == ",":
@@ -367,16 +368,35 @@ def convert(filename, data):
 # Number parsing is vendored from the shared numparse module (identical copy in DataLens, ReportKit, DiffSheet).
 from numparse import num, num_eu, column_decimal_comma, clean as _clean, ambiguous_comma, decimal_comma_shape
 
-INT_RE = re.compile(r"^[+-]?\d+$"); LEAD0_RE = re.compile(r"^[+-]?0\d")
+INT_RE = re.compile(r"^[+-]?\d+$", re.ASCII); LEAD0_RE = re.compile(r"^[+-]?0\d", re.ASCII)   # ASCII-only: JS \\d never matches Unicode digits
 def _exact(v, decimal_comma=False):
     """int when the digits fit exactly (64-bit, no leading zeros), else float when 15 significant
-    digits hold it exactly, else None - the caller keeps the column as text so no digit is rounded."""
+    digits hold it exactly. Longer strings are still numbers when the extra digits are float noise
+    (a float round-trips every digit, or the value is within 1e-9 relative of a clean 6-digit
+    rounding, like 1714.5000000000002); otherwise None - the caller keeps the column as text so no
+    digit is rounded."""
     s = _clean(v, decimal_comma)
     if INT_RE.match(s):
         if LEAD0_RE.match(s): return None
+        if len(s.lstrip("+-").lstrip("0") or "0") > 15: return None   # a bare long integer is an identifier (account/serial number): every digit matters and it is never float noise
         i = int(s)
         return i if abs(i) <= 9223372036854775807 else None
-    if len(re.sub(r"\D", "", s.lower().split("e")[0]).lstrip("0")) > 15: return None
+    if len(re.sub(r"\D", "", s.lower().split("e")[0], flags=re.ASCII).lstrip("0")) > 15:
+        # Longer digit strings are still numbers when the extra digits are float noise: either the
+        # float holds every digit exactly (1714.5000000000002 round-trips), or the value sits within
+        # 1e-9 relative of a short clean rounding (6 significant digits). Genuine long values like
+        # account numbers fail both and stay text. (A bare 1e-9 tolerance to a 12-digit rounding would
+        # accept those: their dropped tail is well under 1e-9 relative.)
+        try:
+            x = float(s)
+            if not math.isfinite(x): return None
+            exact = decimal.Decimal(s)
+            if decimal.Decimal(repr(x)) == exact: return (num_eu if decimal_comma else num)(v)
+            for k in (1, 2, 3, 4, 5, 6):
+                if abs(exact - decimal.Decimal(format(exact, f".{k}g"))) <= abs(exact) * decimal.Decimal("1e-9"):
+                    return (num_eu if decimal_comma else num)(v)
+            return None
+        except (decimal.InvalidOperation, ValueError, OverflowError): return None
     return (num_eu if decimal_comma else num)(v)
 
 def looks_like_header(row):
@@ -439,7 +459,8 @@ def analyse(grid, name, decimal=None):
                     if amb_d: notes.append(f'Column {n}: values like "1,25" are not valid thousands groups, so the comma was read as a decimal mark (1,25 = 1.25). Check they are right.')
             else:
                 c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
-                notes.append(f"Column {n} is kept as text to preserve its exact digits (a number type would round them).")
+                bad = next((v for v in vals if _exact(v, dc) is None), "")
+                notes.append(f"Column {n} is kept as text to preserve its exact digits (for example \"{bad[:40]}\"; a number type would round it).")
         elif vals and all(is_date(v) for v in vals): c["kind"] = "date"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
         else:
             c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
