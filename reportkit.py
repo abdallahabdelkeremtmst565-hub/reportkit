@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """ReportKit: turn a data file (CSV, Excel, Word tables, JSON, PDF text) into one self-contained,
 printable HTML report with data-quality checks, charts and plain-English findings.
-Zero third-party dependencies (Python 3.9+). Ideas credited in NOTICE.md."""
+Zero third-party dependencies (Python 3.10+). Ideas credited in NOTICE.md."""
 import base64, calendar, csv, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.6"
+__version__ = "0.3.9"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -41,6 +41,10 @@ def rows_from_csv(data):
     text = data.decode("utf-8-sig", "replace")
     try: dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error: dialect = csv.excel
+    if dialect.delimiter == ",":
+        peek = [r for r in csv.reader(io.StringIO(text[:4096]), dialect) if any(c.strip() for c in r)][:50]
+        if len(peek) > 1 and len(peek[0]) == 1 and all(len(r) == 2 and re.fullmatch(r"[+-]?[\d.]+", r[0].strip()) and re.fullmatch(r"[+-]?\d+", r[1].strip()) for r in peek[1:]):
+            dialect = csv.excel(); dialect.delimiter = ";"   # the comma is a decimal mark (rate / 0,001 / 0,002), not a delimiter
     old = csv.field_size_limit(1_000_000)
     out = Grid(); seen = 0; width = None; wide = False; clipped = False
     try:
@@ -66,6 +70,7 @@ def safe_zip(data):
     infos = z.infolist()
     if len(infos) > 5000: raise ValueError("archive has too many parts")
     if sum(i.file_size for i in infos) > 200 * 1024 * 1024 or any(i.file_size > PART_CAP for i in infos): raise ValueError("archive part is too large (limit 50 MB per part)")
+    if any(i.file_size > 1024 * 1024 and i.file_size > 100 * max(i.compress_size, 1) for i in infos): raise ValueError("archive looks like a zip bomb (over 100:1 compression)")
     return z
 
 def _no_dtd(*a): raise ValueError("XML with DTD/entities is not allowed")
@@ -115,7 +120,7 @@ def _col_index(ref):
     return idx - 1
 
 def _shared_strings(z):
-    out = []; st = {"in_t": False, "cur": [], "clen": 0}
+    out = []; st = {"in_t": False, "cur": [], "clen": 0, "clipped": False}
     def start(n, a):
         if n == "t": st["in_t"] = True
         elif n == "si": st["cur"], st["clen"] = [], 0
@@ -125,9 +130,11 @@ def _shared_strings(z):
             out.append("".join(st["cur"])[:5000])
             if len(out) > MAX_SHARED: raise ValueError("too many shared strings")
     def chars(d):
-        if st["in_t"] and st["clen"] < 5000: st["cur"].append(d); st["clen"] += len(d)
+        if st["in_t"]:
+            if st["clen"] + len(d) > 5000: st["clipped"] = True
+            if st["clen"] < 5000: st["cur"].append(d); st["clen"] += len(d)
     stream_xml(z, "xl/sharedStrings.xml", start, end, chars)
-    return out
+    res = Grid(out); res.clipped = st["clipped"]; return res
 
 XL_DATE_FMTS = set(range(14, 23)) | set(range(27, 37)) | {45, 46, 47} | set(range(50, 59))   # built-in date/time number formats
 def _date_style_ids(z):
@@ -177,19 +184,21 @@ def _xl_serial(v):
     return d.date().isoformat() if x == int(x) else d.strftime("%Y-%m-%d %H:%M")
 
 def _sheet_grid(z, path, ss, date_styles=frozenset()):
-    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "s": None, "buf": None, "blen": 0, "tag": None, "seen": 0, "width": 0}
+    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "s": None, "buf": None, "blen": 0, "tag": None, "seen": 0, "width": 0, "clipped": False}
     def start(n, a):
         if n == "row": st["cells"] = {}
         elif n == "c": st["ref"], st["t"], st["s"], st["buf"], st["blen"] = a.get("r"), a.get("t"), a.get("s"), None, 0
         elif n in ("v", "t") and st["cells"] is not None: st["tag"] = n; st["buf"] = (st["buf"] or []) if n == "t" else []; st["blen"] = st["blen"] if n == "t" else 0
     def chars(d):
-        if st["tag"] and st["buf"] is not None and st["blen"] < 5000: st["buf"].append(d); st["blen"] += len(d)
+        if st["tag"] and st["buf"] is not None:
+            if st["blen"] + len(d) > 5000: st["clipped"] = True
+            if st["blen"] < 5000: st["buf"].append(d); st["blen"] += len(d)
     def end(n):
         if n in ("v", "t"): st["tag"] = None if n == "v" else st["tag"]
         if n == "c" and st["cells"] is not None and st["buf"] is not None:
             i = _col_index(st["ref"])
             if i is not None:
-                val = "".join(st["buf"])
+                val = "".join(st["buf"])[:5000]
                 if st["t"] == "s":
                     try: val = ss[int(val)]
                     except (ValueError, IndexError): val = ""
@@ -205,6 +214,7 @@ def _sheet_grid(z, path, ss, date_styles=frozenset()):
             st["cells"] = None
     stream_xml(z, path, start, end, chars)
     if st["seen"] > len(grid): grid.note = f"Only the first {len(grid) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+    if st["clipped"]: grid.clipped = True
     return grid
 
 def tables_from_xlsx(data):
@@ -221,12 +231,14 @@ def tables_from_xlsx(data):
         if not target: continue
         out[sh.get("name") or f"sheet{n_sheet + 1}"] = _sheet_grid(z, target if target.startswith("xl/") else "xl/" + target, ss, ds)
     if skipped and out: g = next(iter(out.values())); g.note = (g.note + f" {skipped} more sheet(s) were not read (limit {MAX_SHEETS}).").strip()
+    if getattr(ss, "clipped", False) or any(getattr(g, "clipped", False) for g in out.values()):
+        for g in out.values(): g.note = (g.note + f" Cells longer than {MAX_CELL_CHARS:,} characters were shortened.").strip()
     return out
 
 def tables_from_docx(data):
     """Streamed (no document tree in memory), with the same row/cell caps as the other loaders."""
     z = safe_zip(data); out = {}
-    st = {"depth": 0, "ntbl": 0, "tbl": None, "row": None, "cell": None, "width": 0, "seen": 0, "paras": [], "pseen": 0, "pbuf": None}
+    st = {"depth": 0, "ntbl": 0, "tbl": None, "row": None, "cell": None, "width": 0, "seen": 0, "paras": [], "pseen": 0, "pbuf": None, "clipped": False}
     def start(n, a):
         if n == "tbl":
             st["depth"] += 1
@@ -239,8 +251,10 @@ def tables_from_docx(data):
         elif not st["depth"] and n == "p": st["pbuf"], st["plen"] = [], 0
     def chars(d):
         if st["cell"] is not None:
+            if st["clen"] + len(d) > MAX_CELL_CHARS: st["clipped"] = True
             if st["clen"] < MAX_CELL_CHARS: st["cell"].append(d); st["clen"] += len(d)
         elif st["pbuf"] is not None:
+            if st["plen"] + len(d) > MAX_CELL_CHARS: st["clipped"] = True
             if st["plen"] < MAX_CELL_CHARS: st["pbuf"].append(d); st["plen"] += len(d)
     def end(n):
         if n == "tc" and st["depth"] == 1 and st["cell"] is not None:
@@ -254,6 +268,7 @@ def tables_from_docx(data):
             if st["depth"] == 1 and st["tbl"] is not None:
                 g = st["tbl"]
                 if st["seen"] > len(g): g.note = f"Only the first {len(g) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+                if st["clipped"]: g.note = (g.note + f" Cells longer than {MAX_CELL_CHARS:,} characters were shortened.").strip()
                 if g: out[f"table_{st['ntbl']}"] = g
                 st["tbl"] = None
             st["depth"] -= 1
@@ -267,6 +282,7 @@ def tables_from_docx(data):
     skipped = max(0, st["ntbl"] - MAX_SHEETS); extra = []
     if skipped: extra.append(f"{skipped} more table(s) were not read (limit {MAX_SHEETS}).")
     if st["pseen"] > len(st["paras"]): extra.append(f"Only the first {len(st['paras']):,} text lines were loaded (row limit {MAX_ROW_LOAD:,}).")
+    if st["clipped"]: extra.append(f"Text longer than {MAX_CELL_CHARS:,} characters was shortened.")
     out["text"] = capped([["line", "text"]] + [[str(i), p] for i, p in enumerate(st["paras"], 1)], extra=" ".join(extra))
     return out
 
@@ -276,7 +292,8 @@ def tables_from_pdf(data):
     import threading
     try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)   # memory and CPU of the converter are bounded
     except OSError: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
-    timer = threading.Timer(30, p.kill); timer.start()
+    timed_out = []
+    timer = threading.Timer(30, lambda: (timed_out.append(1), p.kill())); timer.start()
     def feed():
         try: p.stdin.write(data)
         except (BrokenPipeError, OSError): pass
@@ -299,6 +316,7 @@ def tables_from_pdf(data):
         if stop: break
     extra = []
     if cut: extra.append(f"PDF text was cut after {MAX_PDF_BYTES // 1_000_000} MB.")
+    if timed_out: extra.append("pdftotext took longer than 30 s and was stopped, so the text is partial.")
     if stop: extra.append("PDF text was cut at the row limit.")
     if len(txt.strip()) == 0: extra.append("No text found. Scanned PDFs need OCR first.")
     return {"text": capped(rows, extra=" ".join(extra))}
@@ -319,9 +337,17 @@ def tables_from_json(data):
             if len(keys) >= MAX_COLS: more_keys = True; continue
             keys[k] = None
     keys = list(keys)
-    cell = lambda v: json.dumps(v)[:MAX_CELL_CHARS] if isinstance(v, (dict, list)) else ("" if v is None else v)
+    clipped = False
+    def cell(v):
+        nonlocal clipped
+        if isinstance(v, (dict, list)): v = json.dumps(v)
+        if v is None: return ""
+        if isinstance(v, str) and len(v) > MAX_CELL_CHARS: clipped = True; return v[:MAX_CELL_CHARS]
+        return v
     rows = [[cell(r.get(k)) for k in keys] if isinstance(r, dict) else [""] * len(keys) for r in obj[:MAX_ROW_LOAD + 1]]
-    g = capped([[str(k) for k in keys]] + rows, rows_seen=len(obj) + 1, extra=(f"Only the first {MAX_COLS} distinct keys were kept." if more_keys else ""))
+    extra = f"Only the first {MAX_COLS} distinct keys were kept." if more_keys else ""
+    if clipped: extra = (extra + f" Cells longer than {MAX_CELL_CHARS:,} characters were shortened.").strip()
+    g = capped([[str(k) for k in keys]] + rows, rows_seen=len(obj) + 1, extra=extra)
     return {"data": g}
 
 def convert(filename, data):
@@ -341,25 +367,56 @@ def num(v):
     if not s or "_" in s or len(s) > 40: return None
     if "," in s:
         if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")   # 1.234,56
-        elif re.fullmatch(r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")        # 1,234 or 1,234.5
+        elif re.fullmatch(r"[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")   # 1,234 or 1,234.5 (never 0-padded)
         elif re.fullmatch(r"[+-]?\d+,\d+", s): s = s.replace(",", ".")                          # 1,56
         else: s = s.replace(",", "")
     try: x = float(s)
     except ValueError: return None
     return x if math.isfinite(x) else None
 
+def num_eu(v):
+    """num() with every comma read as a decimal mark: used when the column's locale is decimal-comma."""
+    s = str(v).replace("$", "").strip()
+    if not s or "_" in s or len(s) > 40: return None
+    if "," in s:
+        if "." in s and s.rindex(".") > s.rindex(","): s = s.replace(",", "")   # a US-shaped value stays US
+        else: s = s.replace(".", "").replace(",", ".")   # 0,001 / 1,25 / 1.234,56
+    try: x = float(s)
+    except ValueError: return None
+    return x if math.isfinite(x) else None
+
+def column_decimal_comma(vals):
+    """True when a column reads its commas as decimal marks: a value has both separators with the comma last (1.234,56),
+    or a comma group that cannot be a thousands group (1,25, 1234,56, 0,001: thousands groups are 3 digits and never 0-padded).
+    Ambiguous values like 0,001 follow the column."""
+    for v in vals:
+        s = str(v).strip()
+        if "," not in s: continue
+        if "." in s and s.rindex(",") > s.rindex("."): return True
+        if re.fullmatch(r"[+-]?\d+,\d+", s) and not re.fullmatch(r"[+-]?[1-9]\d{0,2},\d{3}", s): return True
+    return False
+
 INT_RE = re.compile(r"^[+-]?\d+$"); LEAD0_RE = re.compile(r"^[+-]?0\d")
-def _clean(v): return str(v).replace(",", "").replace("$", "").strip()
-def _exact(v):
+def _clean(v, decimal_comma=False):
+    """Canonicalize a typed number the same way num() parses it. With decimal_comma=True every comma is a decimal mark."""
+    s = str(v).replace("$", "").strip()
+    if "," in s:
+        if "." in s and s.rindex(",") > s.rindex("."): s = s.replace(".", "").replace(",", ".")
+        elif decimal_comma: s = s.replace(".", "").replace(",", ".")
+        elif re.fullmatch(r"[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?", s): s = s.replace(",", "")
+        elif re.fullmatch(r"[+-]?\d+,\d+", s): s = s.replace(",", ".")
+        else: s = s.replace(",", "")
+    return s
+def _exact(v, decimal_comma=False):
     """int when the digits fit exactly (64-bit, no leading zeros), else float when 15 significant
     digits hold it exactly, else None - the caller keeps the column as text so no digit is rounded."""
-    s = _clean(v)
+    s = _clean(v, decimal_comma)
     if INT_RE.match(s):
         if LEAD0_RE.match(s): return None
         i = int(s)
         return i if abs(i) <= 9223372036854775807 else None
     if len(re.sub(r"\D", "", s.lower().split("e")[0]).lstrip("0")) > 15: return None
-    return num(v)
+    return (num_eu if decimal_comma else num)(v)
 
 def looks_like_header(row):
     """A header row is all text. A first row holding numbers is data, even when it comes first
@@ -396,19 +453,27 @@ def analyse(grid, name):
     if len(grid) < 2: raise ValueError("need at least one data row")
     names = []
     for h in grid[0]: names.append(clean_name(h, names))
-    rows = [r + [""] * (len(names) - len(r)) for r in grid[1:]]
+    extra_cells = sum(1 for r in grid[1:] if len(r) > len(names))
+    if extra_cells: notes.append(f"{extra_cells} row(s) had more cells than the header; the extra cells were dropped.")
+    rows = [(r + [""] * (len(names) - len(r)))[:len(names)] for r in grid[1:]]
     cols = []
     if len(names) > 300: notes.append(f"{len(names)} columns found. Only the first 300 are profiled.")
     for i, n in enumerate(names[:300]):
         raw = [str(r[i]).strip() for r in rows]; vals = [v for v in raw if v != ""]
         c = {"name": n, "n": len(rows), "missing": len(rows) - len(vals), "distinct": len(set(vals))}
-        if vals and all(num(v) is not None for v in vals):
-            if all(_exact(v) is not None for v in vals): c["kind"] = "number"; c["vals"] = [_exact(v) for v in vals]; c["raw"] = [_exact(v) if v != "" else None for v in raw]
+        dc = column_decimal_comma(vals)
+        if vals and all((num_eu if dc else num)(v) is not None for v in vals):
+            if all(_exact(v, dc) is not None for v in vals):
+                c["kind"] = "number"; c["vals"] = [_exact(v, dc) for v in vals]; c["raw"] = [_exact(v, dc) if v != "" else None for v in raw]
+                if dc: notes.append(f"Column {n} uses a decimal comma: values like 1.234,56 were read as 1234.56. Check they are right.")
             else:
                 c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
                 notes.append(f"Column {n} is kept as text to preserve its exact digits (a number type would round them).")
         elif vals and all(is_date(v) for v in vals): c["kind"] = "date"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
         else: c["kind"] = "text"; c["vals"] = vals; c["raw"] = [v or None for v in raw]
+        if c["kind"] == "number":
+            try: math.fsum(c["vals"])
+            except OverflowError: notes.append(f"Column {n} has values so large that their total cannot be held in a float: sums may show as inf. The mean is still exact.")
         cols.append(c)
     dup = len(rows) - len({tuple(r) for r in rows})
     return {"name": name, "rows": len(rows), "cols": cols, "dup": dup, "notes": notes}
@@ -416,23 +481,38 @@ def analyse(grid, name):
 def quantile(s, q):
     k = (len(s) - 1) * q; f = int(k); c = min(f + 1, len(s) - 1); return s[f] + (s[c] - s[f]) * (k - f)
 
+def _mean(v):
+    """Fast fmean; falls back to exact rational arithmetic when values are so large that fsum overflows."""
+    try: return statistics.fmean(v)
+    except OverflowError: return statistics.mean(v)
+
+def _pstdev(v):
+    """pstdev, but a spread that cannot be held in a float shows as inf instead of crashing the report."""
+    try: return statistics.pstdev(v)
+    except OverflowError: return float("inf")
+
 def numstats(c):
     v = sorted(c["vals"]); q1, q3 = quantile(v, .25), quantile(v, .75); iqr = q3 - q1
     out = [x for x in v if x < q1 - 1.5 * iqr or x > q3 + 1.5 * iqr] if iqr > 0 else []
-    return {"min": v[0], "max": v[-1], "mean": statistics.fmean(v), "median": statistics.median(v), "std": statistics.pstdev(v) if len(v) > 1 else 0, "outliers": len(out), "q1": q1, "q3": q3}
+    return {"min": v[0], "max": v[-1], "mean": _mean(v), "median": statistics.median(v), "std": _pstdev(v) if len(v) > 1 else 0, "outliers": len(out), "q1": q1, "q3": q3}
 
 def pearson(a, b):
     pairs = [(x, y) for x, y in zip(a, b) if x is not None and y is not None]
     if len(pairs) < 8: return None
-    xs, ys = zip(*pairs); mx, my = statistics.fmean(xs), statistics.fmean(ys)
+    xs, ys = zip(*pairs); mx, my = _mean(xs), _mean(ys)
     sx = sum((x - mx) ** 2 for x in xs) ** .5; sy = sum((y - my) ** 2 for y in ys) ** .5
-    return None if sx == 0 or sy == 0 else sum((x - mx) * (y - my) for x, y in pairs) / (sx * sy)
+    if sx == 0 or sy == 0 or not (math.isfinite(sx) and math.isfinite(sy)): return None
+    return sum((x - mx) * (y - my) for x, y in pairs) / (sx * sy)
 
 def fmt(x):
     if x is None: return ""
     if isinstance(x, float):
+        if not math.isfinite(x): return str(x)   # an overflowed total shows as inf, never a crash or a fake 0
         if x == int(x) and abs(x) < 1e15: return f"{int(x):,}"
-        return f"{x:,.4f}".rstrip("0").rstrip(".")   # decimals survive at any size
+        if abs(x) >= 1e16: return f"{x:.6g}"   # scientific for huge magnitudes, not a 300-digit string
+        s = f"{x:,.6f}".rstrip("0").rstrip(".")   # up to 6 decimals, so small fractions survive
+        if x and float(s.replace(",", "")) == 0: return f"{x:.2e}"   # never show a nonzero value as 0
+        return s
     return f"{x:,}" if isinstance(x, int) else str(x)
 
 def partial_edges(dvals):
@@ -444,7 +524,7 @@ def partial_edges(dvals):
     except (ValueError, calendar.IllegalMonthError): return False, False
     return int(lo[8:10]) > 3, int(hi[8:10]) < dim - 2
 
-AGG = {"sum": sum, "mean": statistics.fmean, "max": max, "min": min}
+AGG = {"sum": sum, "mean": _mean, "max": max, "min": min}
 def trend(a):
     """Monthly aggregate over a date column. The --date/--measure/--agg flags choose; anything not
     chosen is guessed (first date column, best-named measure, sum) and the report says so.
@@ -514,7 +594,7 @@ def bars(items, w=520):
 
 def hist(vals, bins=12, w=520, h=120):
     lo, hi = min(vals), max(vals)
-    if lo == hi: return ""
+    if lo == hi or not math.isfinite(hi - lo): return ""   # a span wider than a float (9e307 to -9e307) cannot be binned
     cnt = [0] * bins
     for v in vals: cnt[min(bins - 1, int((v - lo) / (hi - lo) * bins))] += 1
     mx = max(cnt); bw = (w - 20) / bins
@@ -523,13 +603,16 @@ def hist(vals, bins=12, w=520, h=120):
     return "".join(out) + f'<text x="10" y="{h + 16}">{E(fmt(lo))}</text><text x="{w - 10}" y="{h + 16}" text-anchor="end">{E(fmt(hi))}</text></svg>'
 
 def line(pts, w=700, h=170):
-    mx = max(p[1] for p in pts) or 1; X = lambda i: 40 + i * (w - 90) / (len(pts) - 1); Y = lambda v: h - 8 - v / mx * (h - 30)
+    fin = [p[1] for p in pts if math.isfinite(p[1])]
+    mx = (max(fin) if fin else 1) or 1; X = lambda i: 40 + i * (w - 90) / (len(pts) - 1); Y = lambda v: h - 8 - v / mx * (h - 30)
     s = f'<svg viewBox="0 0 {w} {h + 24}" width="100%" role="img" aria-label="trend line">'
     for i in range(len(pts) - 1):
+        if not (math.isfinite(pts[i][1]) and math.isfinite(pts[i + 1][1])): continue   # an overflowed total draws no segment
         dash = ' stroke-dasharray="5 4"' if pts[i][2] or pts[i + 1][2] else ""
         s += f'<line class="ln" stroke-width="2.5"{dash} x1="{X(i):.1f}" y1="{Y(pts[i][1]):.1f}" x2="{X(i + 1):.1f}" y2="{Y(pts[i + 1][1]):.1f}"/>'
     for i, (k, v, part) in enumerate(pts):
-        s += f'<circle cx="{X(i):.1f}" cy="{Y(v):.1f}" r="4" class="{"dot hollow" if part else "dot"}"><title>{E(k)}{" (partial month)" if part else ""}: {E(fmt(v))}</title></circle>'
+        if math.isfinite(v):
+            s += f'<circle cx="{X(i):.1f}" cy="{Y(v):.1f}" r="4" class="{"dot hollow" if part else "dot"}"><title>{E(k)}{" (partial month)" if part else ""}: {E(fmt(v))}</title></circle>'
         if len(pts) <= 14 or i % -(-len(pts) // 10) == 0: s += f'<text x="{X(i):.1f}" y="{h + 16}" text-anchor="middle">{E(k)}{"*" if part else ""}</text>'
     return s + f'<text x="4" y="12">max {E(fmt(mx))}</text></svg>'
 
@@ -556,7 +639,10 @@ def render(a, title):
     h.append('<h2>At a glance</h2><div class="kpis">' + "".join(f'<div class="card kpi"><b>{E(v)}</b><span>{E(k)}</span></div>' for k, v in [("rows", fmt(n)), ("columns", fmt(len(a["cols"]))), ("empty cells", f"{miss / cells:.1%}"), ("duplicate rows", fmt(a["dup"]))]) + "</div>")
     for note in a["notes"]: h.append(f'<div class="f warn">{E(note)}</div>')
     h.append("<h2>Key findings</h2>" + ("".join(f'<div class="f {k}">{E(s)}</div>' for k, s in F) or '<div class="f">Nothing unusual found.</div>'))
-    if t: h.append(f'<h2>{E(t[1])} by month ({E(t[2])})</h2><div class="card">{line(t[4])}{"<div class=mut>* Hollow point and dashed line: partial month (the data does not cover the whole month). It is left out of the findings.</div>" if any(p[2] for p in t[4]) else ""}</div>')
+    if t:
+        choice = (f'<div class=mut><b>Guessed</b> monthly analysis: date column "{E(t[0])}", measure "{E(t[1])}", aggregation {E(t[2])}. Choose them with --date, --measure and --agg.</div>' if t[3]
+                  else f'<div class=mut>Monthly analysis: date column "{E(t[0])}", measure "{E(t[1])}", aggregation {E(t[2])} (chosen with the command-line flags).</div>')
+        h.append(f'<h2>{E(t[1])} by month ({E(t[2])})</h2><div class="card">{choice}{line(t[4])}{"<div class=mut>* Hollow point and dashed line: partial month (the data does not cover the whole month). It is left out of the findings.</div>" if any(p[2] for p in t[4]) else ""}</div>')
     h.append('<h2>Columns</h2><div class="cols">')
     for c in a["cols"]:
         h.append(f'<div class="card"><b>{E(c["name"])}</b><span class="tag">{c["kind"]}</span><div class="mut">{c["n"] - c["missing"]:,} filled, {c["missing"]:,} empty, {c["distinct"]:,} distinct</div>')
@@ -597,8 +683,13 @@ def main(argv=None):
             res["trend_opts"] = (a.date, a.measure, a.agg or "sum")
         out = a.out or os.path.splitext(a.file)[0] + "_report.html"
         page = render(res, title); mdtext = to_markdown(res, title) if a.md else None
-    except (ValueError, OSError, KeyError, IndexError, StopIteration, csv.Error, zipfile.BadZipFile, RecursionError, MemoryError, json.JSONDecodeError, ET.ParseError) as e:
+    except (ValueError, OSError, KeyError, IndexError, StopIteration, csv.Error, zipfile.BadZipFile, RecursionError, MemoryError, json.JSONDecodeError, ET.ParseError, OverflowError) as e:
         sys.exit(f"could not read this file: {str(e)[:150] or type(e).__name__}")
-    open(out, "w", encoding="utf-8").write(page); print("wrote", out)
-    if mdtext: open(os.path.splitext(out)[0] + ".md", "w", encoding="utf-8").write(mdtext); print("wrote", os.path.splitext(out)[0] + ".md")
+    def atomic(path, text):
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f: f.write(text)
+        os.replace(tmp, path)   # a crash mid-write never leaves a half-written report
+        print("wrote", path)
+    atomic(out, page)
+    if mdtext: atomic(os.path.splitext(out)[0] + ".md", mdtext)
 if __name__ == "__main__": main()
