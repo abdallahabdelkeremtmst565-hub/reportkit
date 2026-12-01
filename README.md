@@ -10,12 +10,14 @@ python3 reportkit.py book.xlsx --sheet Q1 --md       # one sheet, plus a Markdow
 python3 reportkit.py doc.docx -o out.html --title "Q1 review"
 ```
 
-Inputs: `.csv .tsv .xlsx .docx` (tables) `.json` (list of objects) `.pdf` (text lines, needs `pdftotext`).
+Inputs: `.csv .tsv .xlsx .docx` (tables) `.json` (list of objects) `.pdf` (text lines).
+
+**PDF needs poppler.** PDF text is read with the `pdftotext` program. Install it first (`sudo apt install poppler-utils` or `brew install poppler`). Without it, PDF files give a clear error and everything else still works. Scanned PDFs have no text and need OCR first. Version: `python3 reportkit.py --version` (also printed in every report).
 
 ## What is in the report
 
 - **At a glance**: rows, columns, empty cells, duplicate rows.
-- **Key findings**, in sentences: columns that are mostly empty, exact duplicates, constant columns, unusual values (outside 1.5x the middle range), strongly linked columns (|r| >= 0.6, with a reminder that this is not causation), the dominant category, and the monthly trend of the best measure. A partial last month is detected and left out of the comparison, and the report says so.
+- **Key findings**, in sentences: columns that are mostly empty, exact duplicates, constant columns, unusual values (outside 1.5x the middle range), strongly linked columns (|r| >= 0.6, with a reminder that this is not causation), the dominant category, and the monthly trend of the best measure. A partial first or last month (the data starts or stops mid-month) is detected from day-level dates, drawn as a hollow point with a dashed line, left out of the comparison, and named in the findings. With fewer than two full months, no comparison is made and the report says so.
 - **Columns**: a card per column with a histogram, top values or date range.
 - Light/dark switch, print stylesheet, mobile layout. No JavaScript libraries, no external requests.
 
@@ -31,6 +33,10 @@ The sample report is in `sample/marketing_report.html` (print it to PDF from the
 - Office files are streamed (no whole-file XML tree), 50 MB cap per part, XML with DTDs or entities refused. Limits: 1,000 columns, 200,000 rows, 2,000,000 cells, correlations over the first 20 numeric columns; the report shows a warning when data is cut. NaN, inf, 1e999 and 1_000 are treated as text.
 - PDFs are read through a pipe to `pdftotext`; nothing is written to disk except the report you ask for.
 
+## What gets cut, and how you are told
+
+Every cut is reported in a yellow box at the top of the report (and nothing is cut silently): more than 200,000 rows, more than 2,000,000 cells, more than 1,000 columns (or 1,000 distinct JSON keys), more than 300 columns profiled, cells over 5,000 characters, sheets or tables beyond 50, PDF text beyond 20 MB. Input files over 50 MB are refused before they are read.
+
 ## Limits
 
 - Checks are simple on purpose. Treat them as prompts to look closer.
@@ -40,8 +46,10 @@ The sample report is in `sample/marketing_report.html` (print it to PDF from the
 ## Tests
 
 ```
-python3 test.py     # 16 checks
+python3 test.py     # 29 checks: large input, spreadsheet, PDF (generated in the test), partial months, every truncation warning, byte caps
 ```
+
+CI (`.github/workflows/ci.yml`) runs the same tests on Python 3.9, 3.10 and 3.12 with poppler installed, so the PDF tests really run there. Locally the PDF tests are skipped when `pdftotext` is missing.
 
 ## License
 
