@@ -1,6 +1,6 @@
 # ReportKit
 
-Give it a data file, get one self-contained HTML report you can open, print to PDF or email. It checks data quality, draws the charts, and writes the findings in plain English. One Python file, no pip install, nothing leaves your machine.
+Give it a data file, get one self-contained HTML report you can open, print to PDF or email. It checks data quality, draws the charts, and writes the findings in plain English. One Python file, no pip install, nothing leaves your machine. Headers in any alphabet are kept as written, and a first row that looks like data (a summary tab such as `Total,5000`) is kept as data under generated column names, with a note in the report.
 
 ![Report, light](docs/01-report-light.svg)
 
@@ -41,12 +41,12 @@ Every cut is reported in a yellow box at the top of the report (and nothing is c
 
 - Checks are simple on purpose. Treat them as prompts to look closer.
 - Only the first table or sheet is reported unless you pass `--sheet`.
-- Dates are recognised in ISO form (`2026-03-15`).
+- Dates are recognised in ISO form (`2026-03-15`) with a real month and day; `2026-16-01` is treated as text.
 
 ## Tests
 
 ```
-python3 test.py     # 29 checks: large input, spreadsheet, PDF (generated in the test), partial months, every truncation warning, byte caps
+python3 test.py     # 33 checks: large input, spreadsheet, PDF (generated in the test), partial months, every truncation warning, byte caps
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same tests on Python 3.9, 3.10 and 3.12 with poppler installed, so the PDF tests really run there. Locally the PDF tests are skipped when `pdftotext` is missing.
