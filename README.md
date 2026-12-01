@@ -10,7 +10,7 @@ python3 reportkit.py book.xlsx --sheet Q1 --md       # one sheet, plus a Markdow
 python3 reportkit.py doc.docx -o out.html --title "Q1 review"
 ```
 
-Inputs: `.csv .tsv .xlsx .docx` (tables) `.json` (list of objects) `.pdf` (text lines).
+Inputs: `.csv .tsv .xlsx .docx` (tables) `.json` (list of objects) `.pdf` (text lines). Excel date cells become ISO dates, not serial numbers. PDF import reads text only, never tables: a table inside a PDF becomes plain text lines. Whole numbers keep every digit (64-bit integers, decimals to 15 significant digits; anything longer stays text, with a note). The monthly chart guesses its date column, measure and aggregation and says so; choose them with `--date`, `--measure` and `--agg` (sum, mean, max, min, count).
 
 **PDF needs poppler.** PDF text is read with the `pdftotext` program. Install it first (`sudo apt install poppler-utils` or `brew install poppler`). Without it, PDF files give a clear error and everything else still works. Scanned PDFs have no text and need OCR first. Version: `python3 reportkit.py --version` (also printed in every report).
 
@@ -46,7 +46,7 @@ Every cut is reported in a yellow box at the top of the report (and nothing is c
 ## Tests
 
 ```
-python3 test.py     # 34 checks: large input, spreadsheet, PDF (generated in the test), partial months, every truncation warning, byte caps
+python3 test.py     # 44 checks: large input, spreadsheet, PDF (generated in the test), partial months, every truncation warning, byte caps
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same tests on Python 3.9, 3.10 and 3.12 with poppler installed, so the PDF tests really run there. Locally the PDF tests are skipped when `pdftotext` is missing.
