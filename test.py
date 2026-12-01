@@ -83,6 +83,11 @@ def make_pdf(lines):
 
 HAVE_PDFTOTEXT = subprocess.run(["which", "pdftotext"], capture_output=True).returncode == 0
 class Headers(unittest.TestCase):
+    def test_many_number_columns_say_correlations_are_capped(self):
+        hdr = ",".join(f"n{i}" for i in range(21))
+        body = "\n".join(",".join(str(i + j) for j in range(21)) for i in range(12))
+        a = r.analyse(grid(hdr + "\n" + body + "\n"), "t"); txt = " ".join(s for _, s in r.findings(a))
+        self.assertIn("correlations were checked across the first 20 only", txt)
     def test_arabic_headers_kept(self):
         a = r.analyse(grid("البند,المبلغ\nقهوة,15\nغداء,60\n"), "t")
         self.assertEqual([c["name"] for c in a["cols"]], ["البند", "المبلغ"])
