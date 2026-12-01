@@ -2,11 +2,14 @@
 """ReportKit: turn a data file (CSV, Excel, Word tables, JSON, PDF text) into one self-contained,
 printable HTML report with data-quality checks, charts and plain-English findings.
 Zero third-party dependencies (Python 3.9+). Ideas credited in NOTICE.md."""
-import base64, csv, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
+import base64, calendar, csv, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
+__version__ = "0.3.0"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
+MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
+MAX_CELL_CHARS, MAX_PDF_BYTES = 5000, 20_000_000
 class Grid(list):
     """Rows of cells plus an optional human-readable note about truncation."""
     note = ""
@@ -18,33 +21,43 @@ def clean_name(s, used=()):
     while s in used: s, n = f"{base}_{n}", n + 1
     return s
 
-def capped(grid, rows_seen=None):
+def capped(grid, rows_seen=None, extra=""):
     """Enforce the row, column and total-cell caps while keeping a note."""
     if not grid: return grid
     g = Grid(); width = min(max(len(grid[0]), 1), MAX_COLS); limit = min(MAX_ROW_LOAD + 1, MAX_CELLS // width + 1)
     for i, r in enumerate(grid):
         if i >= limit: break
         g.append(r[:MAX_COLS])
-    total = rows_seen if rows_seen is not None else len(grid)
-    if len(g) < total: g.note = f"Only the first {len(g) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
-    if len(grid[0]) > MAX_COLS: g.note += f" Only the first {MAX_COLS} columns were loaded."
+    total = rows_seen if rows_seen is not None else len(grid); nn = []
+    if len(grid[0]) > MAX_COLS or any(len(r) > MAX_COLS for r in grid[:limit]): nn.append(f"Only the first {MAX_COLS} columns were loaded.")
+    if len(g) < total: nn.append(f"Only the first {len(g) - 1:,} of {total - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells).")
+    if extra: nn.append(extra)
+    g.note = " ".join(nn)
     return g
 
 def rows_from_csv(data):
+    if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     text = data.decode("utf-8-sig", "replace")
     try: dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error: dialect = csv.excel
     old = csv.field_size_limit(1_000_000)
-    out = Grid(); seen = 0; width = None
+    out = Grid(); seen = 0; width = None; wide = False; clipped = False
     try:
         for r in csv.reader(io.StringIO(text), dialect):
             if not any(c.strip() for c in r): continue
             seen += 1
+            if len(r) > MAX_COLS: wide = True
             if width is None: width = min(len(r), MAX_COLS) or 1
-            if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width): out.append([c[:5000] for c in r[:MAX_COLS]])
+            if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width):
+                if any(len(c) > MAX_CELL_CHARS for c in r[:MAX_COLS]): clipped = True
+                out.append([c[:MAX_CELL_CHARS] for c in r[:MAX_COLS]])
     except csv.Error as e: raise ValueError("could not read CSV: " + str(e)[:100])
     finally: csv.field_size_limit(old)
-    if len(out) < seen: out.note = f"Only the first {len(out) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+    nn = []
+    if wide: nn.append(f"Only the first {MAX_COLS} columns were loaded.")
+    if len(out) < seen: nn.append(f"Only the first {len(out) - 1:,} of {seen - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells).")
+    if clipped: nn.append(f"Cells longer than {MAX_CELL_CHARS:,} characters were shortened.")
+    out.note = " ".join(nn)
     return out
 
 def safe_zip(data):
@@ -148,55 +161,83 @@ def tables_from_xlsx(data):
     wb = safe_xml(_read_part(z, "xl/workbook.xml", 5_000_000))
     rel = {r.get("Id"): r.get("Target") for r in safe_xml(_read_part(z, "xl/_rels/workbook.xml.rels", 5_000_000))}
     rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    skipped = 0
     for n_sheet, sh in enumerate(wb.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}sheet")):
-        if n_sheet >= MAX_SHEETS: break
+        if n_sheet >= MAX_SHEETS: skipped += 1; continue
         target = (rel.get(sh.get(rid)) or "").lstrip("/")
         if not target: continue
         out[sh.get("name") or f"sheet{n_sheet + 1}"] = _sheet_grid(z, target if target.startswith("xl/") else "xl/" + target, ss)
+    if skipped and out: g = next(iter(out.values())); g.note = (g.note + f" {skipped} more sheet(s) were not read (limit {MAX_SHEETS}).").strip()
     return out
 
 def tables_from_docx(data):
     z = safe_zip(data)
     W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     root = safe_xml(_read_part(z, "word/document.xml")); out = {}
+    skipped = 0
     for i, tbl in enumerate(root.iter(W + "tbl"), 1):
-        if i > MAX_SHEETS: break
+        if i > MAX_SHEETS: skipped += 1; continue
         grid = capped([["".join(t.text or "" for t in tc.iter(W + "t")) for tc in tr.iter(W + "tc")] for tr in tbl.iter(W + "tr")])
         if grid: out[f"table_{i}"] = grid
     paras = ["".join(t.text or "" for t in p.iter(W + "t")) for p in root.iter(W + "p")]
-    out["text"] = capped([["line", "text"]] + [[str(i), p[:5000]] for i, p in enumerate(paras, 1) if p.strip()])
+    out["text"] = capped([["line", "text"]] + [[str(i), p[:MAX_CELL_CHARS]] for i, p in enumerate(paras, 1) if p.strip()], extra=(f"{skipped} more table(s) were not read (limit {MAX_SHEETS})." if skipped else ""))
     return out
 
 def tables_from_pdf(data):
-    try: txt = subprocess.run(["pdftotext", "-layout", "-", "-"], input=data, capture_output=True, timeout=30, check=True).stdout[:20_000_000].decode("utf-8", "replace")
-    except (OSError, subprocess.SubprocessError): raise ValueError("PDF needs the 'pdftotext' tool (poppler) installed, or the file is not a readable PDF")
-    rows = [["page", "line", "text"]]
-    for p, page in enumerate(txt.split("\f"), 1):
+    """Read text with poppler's pdftotext (must be installed). Output is capped while it is being read."""
+    if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
+    import threading
+    try: p = subprocess.Popen(["pdftotext", "-layout", "-", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
+    timer = threading.Timer(30, p.kill); timer.start()
+    def feed():
+        try: p.stdin.write(data)
+        except (BrokenPipeError, OSError): pass
+        finally:
+            try: p.stdin.close()
+            except OSError: pass
+    feeder = threading.Thread(target=feed, daemon=True); feeder.start()
+    raw = p.stdout.read(MAX_PDF_BYTES + 1); cut = len(raw) > MAX_PDF_BYTES
+    if cut: p.kill()
+    p.wait(); timer.cancel()
+    if p.returncode not in (0, None) and not cut and not raw: raise ValueError("could not read this PDF (is it encrypted or damaged?)")
+    txt = raw[:MAX_PDF_BYTES].decode("utf-8", "replace")
+    rows = [["page", "line", "text"]]; clipped = False; stop = False
+    for pg, page in enumerate(txt.split("\f"), 1):
         for n, line in enumerate((l for l in page.splitlines() if l.strip()), 1):
-            rows.append([str(p), str(n), line.strip()[:5000]])
-            if len(rows) > MAX_ROW_LOAD: break
-    return {"text": capped(rows)}
+            if len(line.strip()) > MAX_CELL_CHARS: clipped = True
+            rows.append([str(pg), str(n), line.strip()[:MAX_CELL_CHARS]])
+            if len(rows) > MAX_ROW_LOAD + 1: stop = True; break
+        if stop: break
+    extra = []
+    if cut: extra.append(f"PDF text was cut after {MAX_PDF_BYTES // 1_000_000} MB.")
+    if stop: extra.append("PDF text was cut at the row limit.")
+    if len(txt.strip()) == 0: extra.append("No text found. Scanned PDFs need OCR first.")
+    return {"text": capped(rows, extra=" ".join(extra))}
 
 def tables_from_json(data):
+    if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     try: obj = json.loads(data.decode("utf-8-sig"))
     except RecursionError: raise ValueError("JSON nested too deeply")
     if isinstance(obj, dict):
         lists = [v for v in obj.values() if isinstance(v, list) and v and isinstance(v[0], dict)]
         obj = lists[0] if lists else [obj]
     if not (isinstance(obj, list) and obj and isinstance(obj[0], dict)): raise ValueError("JSON must be a list of objects")
-    keys = {}                                  # dict keeps order, O(1) membership
+    keys = {}; more_keys = False               # dict keeps order, O(1) membership
     for r in obj[:MAX_ROW_LOAD + 1]:
         if not isinstance(r, dict): continue
         for k in r:
-            if len(keys) >= MAX_COLS: break
-            keys.setdefault(k, None)
+            if k in keys: continue
+            if len(keys) >= MAX_COLS: more_keys = True; continue
+            keys[k] = None
     keys = list(keys)
-    cell = lambda v: json.dumps(v)[:5000] if isinstance(v, (dict, list)) else ("" if v is None else v)
+    cell = lambda v: json.dumps(v)[:MAX_CELL_CHARS] if isinstance(v, (dict, list)) else ("" if v is None else v)
     rows = [[cell(r.get(k)) for k in keys] if isinstance(r, dict) else [""] * len(keys) for r in obj[:MAX_ROW_LOAD + 1]]
-    g = capped([[str(k) for k in keys]] + rows, rows_seen=len(obj) + 1)
+    g = capped([[str(k) for k in keys]] + rows, rows_seen=len(obj) + 1, extra=(f"Only the first {MAX_COLS} distinct keys were kept." if more_keys else ""))
     return {"data": g}
 
 def convert(filename, data):
+    if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     ext = os.path.splitext(filename.lower())[1]
     if ext in (".csv", ".tsv", ".txt"): return {"": rows_from_csv(data)}
     if ext == ".xlsx": return tables_from_xlsx(data)
@@ -258,15 +299,24 @@ def fmt(x):
         return f"{x:,.2f}".rstrip("0").rstrip(".")
     return f"{x:,}" if isinstance(x, int) else str(x)
 
+def partial_edges(dvals):
+    """(first_month_partial, last_month_partial) judged from day-level dates. Month-only dates cannot be judged."""
+    ds = sorted(v[:10] for v in dvals if v and len(v) >= 10)
+    if not ds: return False, False
+    lo, hi = ds[0], ds[-1]; dim = calendar.monthrange(int(hi[:4]), int(hi[5:7]))[1]
+    return int(lo[8:10]) > 3, int(hi[8:10]) < dim - 2
+
 def trend(a):
-    """Monthly sum of the best measure over the first date column."""
+    """Monthly sum of the best measure over the first date column. Points are (month, value, is_partial)."""
     d = next((c for c in a["cols"] if c["kind"] == "date"), None); ms = [c for c in a["cols"] if c["kind"] == "number" and c["distinct"] > 2]
     if not d or not ms: return None
     m = max(ms, key=lambda c: sum(1 for k in ("revenue", "sales", "amount", "total", "price", "cost") if k in c["name"]) * 1e9 + c["distinct"])
     agg = {}
     for dv, mv in zip(d["raw"], m["raw"]):
         if dv and mv is not None: agg[dv[:7]] = agg.get(dv[:7], 0) + mv
-    return (d["name"], m["name"], sorted(agg.items())) if len(agg) >= 3 else None
+    if len(agg) < 3: return None
+    months = sorted(agg); fp, lp = partial_edges([v for v in d["raw"] if v])
+    return (d["name"], m["name"], [(k, agg[k], (fp and k == months[0]) or (lp and k == months[-1])) for k in months])
 
 def findings(a):
     f = []; n = a["rows"]
@@ -291,12 +341,13 @@ def findings(a):
     for _, r, x, y in sorted(best, reverse=True)[:3]: f.append(("info", f"{x} and {y} move {'together' if r > 0 else 'in opposite directions'} (correlation {r:.2f}). That shows they are linked, not that one causes the other."))
     t = trend(a)
     if t:
-        pts = t[2]; dcol = next(c for c in a["cols"] if c["name"] == t[0]); lastday = max(dcol["vals"]); partial = len(lastday) >= 10 and int(lastday[8:10]) < 28
-        full = pts[:-1] if partial and len(pts) > 3 else pts
-        hi = max(full, key=lambda p: p[1]); lo = min(full, key=lambda p: p[1]); first, last = full[0][1], full[-1][1]
-        msg = f"{t[1]} by month: highest in {hi[0]} ({fmt(hi[1])}), lowest in {lo[0]} ({fmt(lo[1])})."
-        if first: msg += f" First to last full month: {fmt(last - first)} ({(last - first) / first:+.0%})."
-        if full is not pts: msg += f" {pts[-1][0]} is left out of the comparison because the data stops on {lastday}."
+        pts = t[2]; full = [p for p in pts if not p[2]]; part = [p[0] for p in pts if p[2]]
+        if len(full) >= 2:
+            hi = max(full, key=lambda p: p[1]); lo = min(full, key=lambda p: p[1]); first, last = full[0][1], full[-1][1]
+            msg = f"{t[1]} by month: highest in {hi[0]} ({fmt(hi[1])}), lowest in {lo[0]} ({fmt(lo[1])})."
+            if first: msg += f" First to last full month ({full[0][0]} to {full[-1][0]}): {fmt(last - first)} ({(last - first) / first:+.0%})."
+        else: msg = f"{t[1]} by month: fewer than two full months of data, so no month-to-month comparison is made."
+        if part: msg += f" Partial month{'s' if len(part) > 1 else ''} left out: {', '.join(part)} (the data does not cover the whole month)."
         f.append(("info", msg))
     return f
 
@@ -320,11 +371,14 @@ def hist(vals, bins=12, w=520, h=120):
     return "".join(out) + f'<text x="10" y="{h + 16}">{E(fmt(lo))}</text><text x="{w - 10}" y="{h + 16}" text-anchor="end">{E(fmt(hi))}</text></svg>'
 
 def line(pts, w=700, h=170):
-    mx = max(v for _, v in pts) or 1; X = lambda i: 40 + i * (w - 90) / (len(pts) - 1); Y = lambda v: h - 8 - v / mx * (h - 30)
-    s = f'<svg viewBox="0 0 {w} {h + 24}" width="100%" role="img" aria-label="trend line"><polyline fill="none" class="ln" stroke-width="2.5" points="{" ".join(f"{X(i):.1f},{Y(v):.1f}" for i, (_, v) in enumerate(pts))}"/>'
-    for i, (k, v) in enumerate(pts):
-        s += f'<circle cx="{X(i):.1f}" cy="{Y(v):.1f}" r="3.5" class="dot"><title>{E(k)}: {E(fmt(v))}</title></circle>'
-        if len(pts) <= 14 or i % -(-len(pts) // 10) == 0: s += f'<text x="{X(i):.1f}" y="{h + 16}" text-anchor="middle">{E(k)}</text>'
+    mx = max(p[1] for p in pts) or 1; X = lambda i: 40 + i * (w - 90) / (len(pts) - 1); Y = lambda v: h - 8 - v / mx * (h - 30)
+    s = f'<svg viewBox="0 0 {w} {h + 24}" width="100%" role="img" aria-label="trend line">'
+    for i in range(len(pts) - 1):
+        dash = ' stroke-dasharray="5 4"' if pts[i][2] or pts[i + 1][2] else ""
+        s += f'<line class="ln" stroke-width="2.5"{dash} x1="{X(i):.1f}" y1="{Y(pts[i][1]):.1f}" x2="{X(i + 1):.1f}" y2="{Y(pts[i + 1][1]):.1f}"/>'
+    for i, (k, v, part) in enumerate(pts):
+        s += f'<circle cx="{X(i):.1f}" cy="{Y(v):.1f}" r="4" class="{"dot hollow" if part else "dot"}"><title>{E(k)}{" (partial month)" if part else ""}: {E(fmt(v))}</title></circle>'
+        if len(pts) <= 14 or i % -(-len(pts) // 10) == 0: s += f'<text x="{X(i):.1f}" y="{h + 16}" text-anchor="middle">{E(k)}{"*" if part else ""}</text>'
     return s + f'<text x="4" y="12">max {E(fmt(mx))}</text></svg>'
 
 CSS = """:root{--bg:#f6f7fb;--card:#fff;--ink:#1b2033;--mut:#6b7390;--line:#e3e6f0;--acc:#4f46e5;--warn:#92400e;--warnbg:#fef3c7}
@@ -335,7 +389,7 @@ main{max-width:980px;margin:0 auto;padding:22px 16px}header{display:flex;gap:12p
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.kpi b{display:block;font-size:24px}.kpi span{color:var(--mut);font-size:13px}
 .f{padding:8px 12px;border-radius:10px;margin:6px 0;background:var(--card);border:1px solid var(--line)}.f.warn{background:var(--warnbg);color:var(--warn);border-color:transparent}
 .cols{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:12px}table{border-collapse:collapse;font-size:13px;width:100%}td,th{padding:3px 8px;border-bottom:1px solid var(--line);text-align:left}td.n{text-align:right}
-svg text{fill:var(--mut);font-size:11px}.bar{fill:var(--acc)}.ln{stroke:var(--acc)}.dot{fill:var(--acc)}.tag{font-size:11px;background:var(--line);padding:1px 8px;border-radius:99px;margin-left:6px}
+svg text{fill:var(--mut);font-size:11px}.bar{fill:var(--acc)}.ln{stroke:var(--acc)}.dot{fill:var(--acc)}.dot.hollow{fill:var(--card);stroke:var(--acc);stroke-width:2}.tag{font-size:11px;background:var(--line);padding:1px 8px;border-radius:99px;margin-left:6px}
 button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
 @media(max-width:560px){.cols{grid-template-columns:1fr}h1{font-size:21px}}
 @media print{body{background:#fff;color:#000}button{display:none}.card,.f{break-inside:avoid}[data-theme=dark]{--bg:#fff}}"""
@@ -346,11 +400,11 @@ def render(a, title):
     n = a["rows"]; F = findings(a); t = trend(a)
     miss = sum(c["missing"] for c in a["cols"]); cells = n * len(a["cols"])
     h = [f'<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="{CSP_META}"><title>{E(title)}</title><style>{CSS}</style></head><body><main>',
-         f'<header><div><h1>{E(title)}</h1><div class="mut">Source: {E(a["name"])} &middot; generated {datetime.date.today().isoformat()} by ReportKit</div></div><span class="sp"></span><button id="th">Light / dark</button><button id="pr">Print / PDF</button></header>']
+         f'<header><div><h1>{E(title)}</h1><div class="mut">Source: {E(a["name"])} &middot; generated {datetime.date.today().isoformat()} by ReportKit {__version__}</div></div><span class="sp"></span><button id="th">Light / dark</button><button id="pr">Print / PDF</button></header>']
     h.append('<h2>At a glance</h2><div class="kpis">' + "".join(f'<div class="card kpi"><b>{E(v)}</b><span>{E(k)}</span></div>' for k, v in [("rows", fmt(n)), ("columns", fmt(len(a["cols"]))), ("empty cells", f"{miss / cells:.1%}"), ("duplicate rows", fmt(a["dup"]))]) + "</div>")
     for note in a["notes"]: h.append(f'<div class="f warn">{E(note)}</div>')
     h.append("<h2>Key findings</h2>" + ("".join(f'<div class="f {k}">{E(s)}</div>' for k, s in F) or '<div class="f">Nothing unusual found.</div>'))
-    if t: h.append(f'<h2>{E(t[1])} by month</h2><div class="card">{line(t[2])}</div>')
+    if t: h.append(f'<h2>{E(t[1])} by month</h2><div class="card">{line(t[2])}{"<div class=mut>* Hollow point and dashed line: partial month (the data does not cover the whole month). It is left out of the findings.</div>" if any(p[2] for p in t[2]) else ""}</div>')
     h.append('<h2>Columns</h2><div class="cols">')
     for c in a["cols"]:
         h.append(f'<div class="card"><b>{E(c["name"])}</b><span class="tag">{c["kind"]}</span><div class="mut">{c["n"] - c["missing"]:,} filled, {c["missing"]:,} empty, {c["distinct"]:,} distinct</div>')
@@ -372,11 +426,12 @@ def to_markdown(a, title):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Make a self-contained HTML report from a data file")
-    ap.add_argument("file"); ap.add_argument("-o", "--out", default=None); ap.add_argument("--title"); ap.add_argument("--sheet", help="sheet/table name when the file has several"); ap.add_argument("--md", action="store_true", help="also write a Markdown summary")
+    ap.add_argument("--version", action="version", version="reportkit " + __version__); ap.add_argument("file"); ap.add_argument("-o", "--out", default=None); ap.add_argument("--title"); ap.add_argument("--sheet", help="sheet/table name when the file has several"); ap.add_argument("--md", action="store_true", help="also write a Markdown summary")
     a = ap.parse_args(argv)
     try:
-        if os.path.getsize(a.file) > 50 * 1024 * 1024: sys.exit("file larger than 50 MB")
-        tables = convert(os.path.basename(a.file), open(a.file, "rb").read())
+        with open(a.file, "rb") as fh: raw = fh.read(MAX_INPUT + 1)   # never read more than the cap
+        if len(raw) > MAX_INPUT: sys.exit(f"could not read this file: larger than {MAX_INPUT // 1024 // 1024} MB")
+        tables = convert(os.path.basename(a.file), raw)
         if a.sheet and a.sheet not in tables: sys.exit("sheet not found. Available: " + ", ".join(k or "(default)" for k in tables))
         key = a.sheet if a.sheet else next(iter(tables))
         title = a.title or os.path.splitext(os.path.basename(a.file))[0].replace("_", " ").title() + " report"
