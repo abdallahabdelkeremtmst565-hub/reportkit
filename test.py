@@ -1,4 +1,5 @@
 import io, json, math, os, subprocess, sys, tempfile, unittest, zipfile
+from pathlib import Path
 import reportkit as r; from reportkit import analyse, rows_from_csv
 
 def grid(text): return r.convert("t.csv", text.encode())[""]
@@ -27,9 +28,9 @@ class T(unittest.TestCase):
         self.assertNotIn("http://", out.replace("http://www.w3.org", "")); self.assertNotIn("https://", out); self.assertNotIn("src=", out)
     def test_cli_and_md(self):
         with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "x.csv"); open(p, "w").write("a,b\n1,2\n3,4\n5,9\n")
+            p = os.path.join(d, "x.csv"); Path(p).write_text("a,b\n1,2\n3,4\n5,9\n")
             subprocess.run([sys.executable, "reportkit.py", p, "--md"], check=True, capture_output=True)
-            self.assertIn("Key findings", open(os.path.join(d, "x_report.md")).read()); self.assertTrue(open(os.path.join(d, "x_report.html")).read().startswith("<!doctype html>"))
+            self.assertIn("Key findings", Path(os.path.join(d, "x_report.md")).read_text()); self.assertTrue(Path(os.path.join(d, "x_report.html")).read_text().startswith("<!doctype html>"))
     def test_bad_inputs(self):
         for bad in [b"", b"a,b\n"]:
             with self.assertRaises(Exception): r.analyse(grid(bad.decode()), "t")
@@ -158,14 +159,14 @@ class T(unittest.TestCase):
         self.assertEqual(ae["cols"][0]["kind"], "number"); self.assertEqual(ae["cols"][0]["vals"], [1234.56, 2345678.9])
     def test_hide_name_masks_source_in_html_and_markdown(self):
         d = tempfile.mkdtemp(); f = os.path.join(d, "secret_client_data.csv")
-        open(f, "w").write("a\n1\n2\n")
+        Path(f).write_text("a\n1\n2\n")
         out = os.path.join(d, "r.html")
         r.main([f, "-o", out, "--md", "--hide-name"])
-        page = open(out, encoding="utf-8").read(); mdt = open(os.path.splitext(out)[0] + ".md", encoding="utf-8").read()
+        page = Path(out).read_text(encoding="utf-8"); mdt = Path(os.path.splitext(out)[0] + ".md").read_text(encoding="utf-8")
         self.assertNotIn("secret_client_data", page); self.assertIn("(source name hidden)", page)
         self.assertNotIn("secret_client_data", mdt)
-        r.main([f, "-o", out, "--hide-name"]); self.assertNotIn("secret_client_data", open(out, encoding="utf-8").read())
-        r.main([f, "-o", out]); self.assertIn("secret_client_data.csv", open(out, encoding="utf-8").read())   # default keeps the name
+        r.main([f, "-o", out, "--hide-name"]); self.assertNotIn("secret_client_data", Path(out).read_text(encoding="utf-8"))
+        r.main([f, "-o", out]); self.assertIn("secret_client_data.csv", Path(out).read_text(encoding="utf-8"))   # default keeps the name
     def test_json_clip_is_noted(self):
         import json as J
         self.assertIn("shortened", r.convert("c.json", J.dumps([{"a": "z" * 6000}]).encode())["data"].note)
@@ -176,6 +177,7 @@ class T(unittest.TestCase):
             def close(self): pass
         class FakeP:
             def __init__(self, *a, **k): self.stdin = FakePipe(); self.stdout = self; self.returncode = -9
+            def close(self): pass   # the real pipe has one; tables_from_pdf closes stdout after the read
             def read(self, n=-1): return b"partial text"
             def kill(self): pass
             def wait(self): return -9
@@ -200,6 +202,21 @@ class T(unittest.TestCase):
         finally: r.PDF_TIMEOUT = old
         self.assertIn("was stopped", msg)
         self.assertLess(time.time() - t0, 25)
+    def test_pdf_wrapper_child_cannot_hold_pipe(self):
+        # a wrapper 'pdftotext' whose child keeps the stdout pipe open: killing only the direct child would block the read forever (cyber). The process-group kill must end both.
+        if os.name != "posix": self.skipTest("process-group kill is POSIX-only")
+        import time
+        d = tempfile.mkdtemp()
+        Path(d, "pdftotext").write_text("#!/bin/sh\nsleep 600\n")   # the wrapper waits on a child that inherits the stdout pipe
+        os.chmod(os.path.join(d, "pdftotext"), 0o755)
+        old_path, old_t = os.environ.get("PATH", ""), r.PDF_TIMEOUT
+        os.environ["PATH"] = d + os.pathsep + old_path; r.PDF_TIMEOUT = 1; t0 = time.time()
+        try:
+            try: r.tables_from_pdf(b"%PDF-1.4 fake"); msg = "no error"
+            except ValueError as e: msg = str(e)
+        finally: os.environ["PATH"] = old_path; r.PDF_TIMEOUT = old_t
+        self.assertIn("was stopped", msg)   # timed out with no output: disclosed, not hung
+        self.assertLess(time.time() - t0, 20)   # pre-fix this read never returns
     def test_ragged_rows_count_real_cells(self):
         wide_row = ",".join(["x"] * 500)
         g = r.rows_from_csv(("a\n" + (wide_row + "\n") * 5000).encode())
@@ -257,7 +274,7 @@ class T(unittest.TestCase):
     def test_cli_garbage_exit(self):
         with tempfile.TemporaryDirectory() as d:
             for name, data in [("x.xlsx", b"notzip"), ("y.docx", b"PK\x03\x04junk"), ("z.json", b"{"), ("w.csv", b"")]:
-                p = os.path.join(d, name); open(p, "wb").write(data)
+                p = os.path.join(d, name); Path(p).write_bytes(data)
                 res = subprocess.run([sys.executable, "reportkit.py", p], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 1, name); self.assertIn("could not read", res.stderr); self.assertNotIn("Traceback", res.stderr)
     def test_xlsx_empty_row_bomb(self):
@@ -320,7 +337,7 @@ class Dates(unittest.TestCase):
         a = r.analyse([["d", "v"], ["2026-01-05", "1"], ["2026-02-05", "2"], ["2026-03-05", "4"]], "t"); self.assertEqual(a["cols"][0]["kind"], "date")
     def test_cli_with_invalid_dates_exits_cleanly(self):
         with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "x.csv"); open(p, "w").write("d,v\n2026-16-01,1\n2026-01-01,2\n2026-02-01,5\n")
+            p = os.path.join(d, "x.csv"); Path(p).write_text("d,v\n2026-16-01,1\n2026-01-01,2\n2026-02-01,5\n")
             res = subprocess.run([sys.executable, "reportkit.py", p], capture_output=True, text=True); self.assertEqual(res.returncode, 0, res.stderr)
 
 class Release(unittest.TestCase):
@@ -358,7 +375,7 @@ class Release(unittest.TestCase):
             for name in ("a.csv", "a.json", "a.pdf", "a.xlsx"):
                 with self.assertRaises(ValueError, msg=name): r.convert(name, b"x" * 2000)
             with tempfile.TemporaryDirectory() as d:
-                p = os.path.join(d, "big.csv"); open(p, "wb").write(b"a\n" + b"1\n" * 1000)
+                p = os.path.join(d, "big.csv"); Path(p).write_bytes(b"a\n" + b"1\n" * 1000)
                 res = subprocess.run([sys.executable, "-c", "import reportkit as r; r.MAX_INPUT=1000; r.main([%r])" % p], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 1); self.assertIn("larger than", res.stderr)
         finally: r.MAX_INPUT = old
@@ -390,15 +407,15 @@ class Release(unittest.TestCase):
         ws2 = wb.create_sheet("Other"); ws2.append(["a", "b"]); ws2.append([1, 2]); ws2.append([3, 4])
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "book.xlsx"); wb.save(p); out = os.path.join(d, "o.html")
-            r.main([p, "-o", out, "--sheet", "Sales", "--md"]); html_ = open(out).read()
+            r.main([p, "-o", out, "--sheet", "Sales", "--md"]); html_ = Path(out).read_text()
             self.assertIn("revenue by month", html_); self.assertIn("book.xlsx / Sales", html_)
             with self.assertRaises(SystemExit): r.main([p, "-o", out, "--sheet", "Nope"])
     def test_cli_measure_validation(self):
         with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "x.csv"); open(p, "w").write("date,revenue\n2026-01-01,1\n2026-02-01,2\n2026-03-01,3\n")
+            p = os.path.join(d, "x.csv"); Path(p).write_text("date,revenue\n2026-01-01,1\n2026-02-01,2\n2026-03-01,3\n")
             with self.assertRaises(SystemExit): r.main([p, "-o", os.path.join(d, "o.html"), "--measure", "nope"])
             r.main([p, "-o", os.path.join(d, "o.html"), "--measure", "revenue", "--agg", "mean"])
-            self.assertIn("revenue by month (mean)", open(os.path.join(d, "o.html")).read())
+            self.assertIn("revenue by month (mean)", Path(os.path.join(d, "o.html")).read_text())
     def test_xlsx_date_cells_become_iso(self):
         try: import openpyxl
         except ImportError: self.skipTest("openpyxl only builds the fixture")
@@ -521,10 +538,10 @@ class HugeValueTests(unittest.TestCase):
         self.assertEqual(r.fmt(1234.567), "1,234.567")   # normal formatting unchanged
     def test_cli_huge_column_writes_report(self):
         with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "h.csv"); open(p, "w").write("a\n9e307\n9e307\n")
+            p = os.path.join(d, "h.csv"); Path(p).write_text("a\n9e307\n9e307\n")
             res = subprocess.run([sys.executable, "reportkit.py", p], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("9e+307", open(os.path.join(d, "h_report.html")).read())
+            self.assertIn("9e+307", Path(os.path.join(d, "h_report.html")).read_text())
 class DisclosureTests(unittest.TestCase):
     def test_hostile_content_is_escaped_and_present(self):
         a = r.analyse(grid('name,v\n"<script>alert(1)</script>",1\n"<b onclick=evil()>x</b>",2\n'), "<b>evil</b>.csv")
@@ -545,8 +562,8 @@ class DisclosureTests(unittest.TestCase):
     def test_readme_ci_versions_match_the_workflow(self):
         import re as _re
         here = os.path.dirname(os.path.abspath(__file__))
-        rd = open(os.path.join(here, "README.md"), encoding="utf-8").read()
-        ci = open(os.path.join(here, ".github", "workflows", "ci.yml"), encoding="utf-8").read()
+        rd = Path(os.path.join(here, "README.md")).read_text(encoding="utf-8")
+        ci = Path(os.path.join(here, ".github", "workflows", "ci.yml")).read_text(encoding="utf-8")
         versions = sorted(set(_re.findall(r"3\.1[0-9]", ci)))
         for v in versions: self.assertIn(v, rd)
     def test_tiny_values_display(self):
@@ -572,9 +589,9 @@ class LocaleOptionTests(unittest.TestCase):
         self.assertEqual(a["cols"][0]["vals"], [1234, 2345])
     def test_cli_decimal_comma(self):
         with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "eu.csv"); open(p, "w").write("n\n1,234\n2,345\n9,876\n")
+            p = os.path.join(d, "eu.csv"); Path(p).write_text("n\n1,234\n2,345\n9,876\n")
             subprocess.run([sys.executable, "reportkit.py", p, "--decimal", "comma"], check=True, capture_output=True)
-            out = open(os.path.join(d, "eu_report.html")).read()
+            out = Path(os.path.join(d, "eu_report.html")).read_text()
             self.assertIn("9.876", out); self.assertIn("forced by --decimal comma", out)
     def test_timed_out_pdf_is_loud(self):
         import threading
@@ -583,6 +600,7 @@ class LocaleOptionTests(unittest.TestCase):
             def close(self): pass
         class FakeP:
             def __init__(self, *a, **k): self.stdin = FakePipe(); self.stdout = self; self.returncode = -9
+            def close(self): pass   # the real pipe has one; tables_from_pdf closes stdout after the read
             def read(self, n=-1): return b""
             def kill(self): pass
             def wait(self): self.returncode = -9; return -9
@@ -602,6 +620,7 @@ class LocaleOptionTests(unittest.TestCase):
             def close(self): pass
         class FakeP:
             def __init__(self, *a, **k): self.stdin = FakePipe(); self.stdout = self; self.returncode = -9
+            def close(self): pass   # the real pipe has one; tables_from_pdf closes stdout after the read
             def read(self, n=-1): return b"partial text here"
             def kill(self): pass
             def wait(self): self.returncode = -9; return -9
@@ -652,10 +671,10 @@ class PallyV0318(unittest.TestCase):
         import tempfile, os, contextlib, io
         with tempfile.TemporaryDirectory() as td:
             src = os.path.join(td, "in.csv"); out = os.path.join(td, "out.html")
-            open(src, "w").write("a,b\n1,2\n3,4,zzragged\n5,6,zzragged2\n")
+            Path(src).write_text("a,b\n1,2\n3,4,zzragged\n5,6,zzragged2\n")
             with contextlib.redirect_stdout(io.StringIO()):
                 r.main([src, "-o", out])
-            page = open(out, encoding="utf-8").read()
+            page = Path(out).read_text(encoding="utf-8")
             self.assertIn("col_3", page)          # the widened column is profiled under its generated name
             self.assertIn("zzragged", page)       # the extra cells' values survive into the report
             self.assertIn("widened", page)        # and the report says what happened
@@ -664,11 +683,11 @@ class PallyV0318(unittest.TestCase):
         import tempfile, os, contextlib, io
         with tempfile.TemporaryDirectory() as td:
             src = os.path.join(td, "in.csv"); out = os.path.join(td, "out.html")
-            open(src, "w").write("a,b\n1,2\n")
+            Path(src).write_text("a,b\n1,2\n")
             os.symlink(src, out + ".tmp")   # the OLD predictable temp path: writing through it would clobber the input
             with contextlib.redirect_stdout(io.StringIO()):
                 r.main([src, "-o", out])
-            self.assertEqual(open(src).read(), "a,b\n1,2\n")   # input intact
+            self.assertEqual(Path(src).read_text(), "a,b\n1,2\n")   # input intact
             self.assertEqual([f for f in os.listdir(td) if f.startswith(".reportkit-")], [])   # temp cleaned up
             self.assertTrue(os.path.exists(out))
 
@@ -677,7 +696,7 @@ class PallyV0319(unittest.TestCase):
 
     def test_data_contract_example_csv_parses_to_five_fields(self):
         import csv, re
-        doc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs", "DATA_CONTRACT.md"), encoding="utf-8").read()
+        doc = Path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs", "DATA_CONTRACT.md")).read_text(encoding="utf-8")
         sec = doc.split("## findings.csv", 1)[1]   # the findings example, not an earlier sample
         block = re.search(r"```csv\n(.*?)```", sec, re.S)
         self.assertIsNotNone(block)
@@ -689,7 +708,7 @@ class PallyV0319(unittest.TestCase):
     def test_output_path_failure_is_a_clean_error(self):
         import contextlib
         src = os.path.join(tempfile.mkdtemp(), "in.csv")
-        open(src, "w").write("a,b\n1,2\n")
+        Path(src).write_text("a,b\n1,2\n")
         with self.assertRaises(SystemExit) as cm:
             r.main([src, "-o", "/no/such/dir-xyz/report.html"])
         self.assertIn("could not write the report", str(cm.exception.code))   # one concise line, no traceback
