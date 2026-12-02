@@ -20,3 +20,5 @@ jobs:
         run: python -m unittest -v test test_numparse test_numparse_diff test_hard
       - name: Make a report from the sample file
         run: python reportkit.py sample/marketing.csv -o /tmp/r.html --md && test -s /tmp/r.html
+      - name: Bounded fuzz run (fixed seed, 15s per reader target)
+        run: python fuzz_targets.py --seconds 15 --seed 1234
