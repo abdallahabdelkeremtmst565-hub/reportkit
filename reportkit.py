@@ -6,7 +6,7 @@ import base64, calendar, csv, decimal, hashlib, io, json, math, os, re, statisti
 import xml.etree.ElementTree as ET
 import signal
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.27"
+__version__ = "0.3.30"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -298,28 +298,35 @@ def tables_from_docx(data):
     return out
 
 
-def _kill_tree(p):
-    """Kill the converter and its whole process group. A wrapper 'pdftotext' script can leave a child holding the stdout pipe: killing only the direct child then leaves p.stdout.read blocked forever (cyber). POSIX kills the group; other platforms fall back to killing the direct child."""
+def _kill_tree(p, pgid=None):
+    """Kill the converter and its whole process group. A wrapper 'pdftotext' script can leave a child holding the stdout pipe: killing only the direct child then leaves p.stdout.read blocked forever (cyber). POSIX kills the group; other platforms fall back to killing the direct child. The pgid is captured at Popen time: once the leader is reaped, getpgid(pid) raises ProcessLookupError and a backgrounded grandchild holding a pipe escapes the kill (cyber v0.3.28)."""
     if os.name == "posix":
         try:
             sig = getattr(signal, "SIGKILL", None)
             if sig is not None:
-                os.killpg(os.getpgid(p.pid), sig); return
+                if pgid is None: pgid = os.getpgid(p.pid)   # fallback for callers without a captured pgid
+                os.killpg(pgid, sig); return
         except Exception: pass   # already exited, no .pid (a mock), or not permitted: fall through to the plain kill
     try: p.kill()
     except Exception: pass
 
 def _pdf_rc_error(rc, err_text):
     """Classify a 126/127 converter exit. Those codes can come from the SHELL (command absent / not executable) or from
-    pdftotext itself - its loader also exits 127 on a missing shared library (Pally v0.3.25): blame the shell's phrasing
-    only when stderr actually carries it. (Startup exceptions before the process exists blame by the exception's filename.)"""
-    detail = err_text[:100] or "no message"; low = err_text.lower()
+    pdftotext itself - its loader also exits 127 on a missing shared library (Pally v0.3.25). A bare substring anywhere
+    in stderr is NOT enough: converter diagnostics can say "not found" or "permission denied" about fonts and files
+    (Pally v0.3.28). The shell/loader verdict stands only when a stderr LINE names pdftotext with the shell's exact
+    closing words: '...pdftotext: command not found' / '...pdftotext: not found' (dash/bash), '...pdftotext: Permission
+    denied', or 'pdftotext: error while loading shared libraries'. Anything else reports the exit code, not a blame."""
+    detail = err_text[:100] or "no message"; lines = err_text.splitlines()
+    def shell_says(words):   # the closing words must follow "pdftotext:" directly and end the line: the shell's signature, never a converter diagnostic about something else
+        pat = re.compile(r"pdftotext:\s*(?:" + words + r")\.?\s*$", re.I)
+        return any(pat.search(l) for l in lines)
     if rc == 127:
-        if "error while loading shared libraries" in low: return ValueError("pdftotext cannot start: a shared library is missing (" + detail + "). Reinstall poppler; PATH is fine.")
-        if "not found" in low: return ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # the shell says the command is absent
+        if any(re.search(r"(?:^|/|\s)pdftotext:\s*error while loading shared libraries", l, re.I) for l in lines): return ValueError("pdftotext cannot start: a shared library is missing (" + detail + "). Reinstall poppler; PATH is fine.")   # the dynamic loader's own phrasing, named program
+        if shell_says("command not found|not found"): return ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # the shell says the command is absent
         return ValueError("pdftotext failed at startup (exit 127): " + detail + ". Check the poppler installation.")   # not the shell's words: not a missing-Poppler verdict
     if rc == 126:
-        if "permission denied" in low: return ValueError("pdftotext was found but could not be executed (permission denied). Check the execute bit and your PATH.")
+        if shell_says("[Pp]ermission denied"): return ValueError("pdftotext was found but could not be executed (permission denied). Check the execute bit and your PATH.")
         return ValueError("pdftotext could not start (exit 126): " + detail)
     return None
 
@@ -327,20 +334,31 @@ def tables_from_pdf(data):
     """Read text with poppler's pdftotext (must be installed). Output is capped while it is being read."""
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     import threading
-    err_tmp = tempfile.TemporaryFile()   # stderr goes to a bounded file, not a pipe: no fill-up deadlock, and the 126/127 messages can be read afterwards (Pally v0.3.25)
-    try:
-        try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_tmp, **({"start_new_session": True} if os.name == "posix" else {}))   # memory and CPU of the converter are bounded
-        except FileNotFoundError as e:
-            if getattr(e, "filename", None) == "/bin/sh": raise ValueError("could not start /bin/sh to run pdftotext: no such file. PDF import needs a POSIX shell plus poppler's 'pdftotext'.")   # the SHELL is missing, not pdftotext (Pally v0.3.24)
-            raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # the exec never happened
-        except PermissionError as e:
-            if getattr(e, "filename", None) == "/bin/sh": raise ValueError("could not start /bin/sh to run pdftotext: permission denied. PDF import needs an executable POSIX shell plus poppler's 'pdftotext'.")   # the SHELL cannot run, not pdftotext (Pally v0.3.24)
-            raise ValueError("could not start pdftotext: permission denied. Poppler may be installed but not executable - check permissions and PATH.")   # NOT a missing Poppler (Pally)
-        except OSError as e: raise ValueError("could not start pdftotext: " + (str(e)[:100] or type(e).__name__))   # report the real startup cause, never a blanket missing-Poppler
-    except BaseException:
-        err_tmp.close(); raise
+    try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **({"start_new_session": True} if os.name == "posix" else {}))   # memory and CPU of the converter are bounded; stderr stays in memory (below)
+    except FileNotFoundError as e:
+        if getattr(e, "filename", None) == "/bin/sh": raise ValueError("could not start /bin/sh to run pdftotext: no such file. PDF import needs a POSIX shell plus poppler's 'pdftotext'.")   # the SHELL is missing, not pdftotext (Pally v0.3.24)
+        raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # the exec never happened
+    except PermissionError as e:
+        if getattr(e, "filename", None) == "/bin/sh": raise ValueError("could not start /bin/sh to run pdftotext: permission denied. PDF import needs an executable POSIX shell plus poppler's 'pdftotext'.")   # the SHELL cannot run, not pdftotext (Pally v0.3.24)
+        raise ValueError("could not start pdftotext: permission denied. Poppler may be installed but not executable - check permissions and PATH.")   # NOT a missing Poppler (Pally)
+    except OSError as e: raise ValueError("could not start pdftotext: " + (str(e)[:100] or type(e).__name__))   # report the real startup cause, never a blanket missing-Poppler
+    err_tail = bytearray()   # stderr never touches disk: a drain thread keeps only its last 4 KB in memory, so a chatty converter cannot fill /tmp and the README's "nothing is written to disk" holds literally (Pally v0.3.28)
+    def drain(f):
+        try:
+            while True:
+                chunk = f.read(65536)
+                if not chunk: break
+                err_tail.extend(chunk); del err_tail[:-4096]
+        except Exception: pass   # a mock without a real pipe: the tail just stays empty
+    err_thread = None
+    if getattr(p, "stderr", None) is not None:
+        err_thread = threading.Thread(target=drain, args=(p.stderr,), daemon=True); err_thread.start()
+    pgid = None
+    if os.name == "posix":
+        try: pgid = os.getpgid(p.pid)   # capture NOW, while the leader certainly exists (start_new_session makes it the group leader)
+        except Exception: pgid = getattr(p, "pid", None)   # a mock without a real process
     timed_out = []
-    timer = threading.Timer(PDF_TIMEOUT, lambda: (timed_out.append(1), _kill_tree(p))); timer.start()
+    timer = threading.Timer(PDF_TIMEOUT, lambda: (timed_out.append(1), _kill_tree(p, pgid))); timer.start()
     def feed():
         try: p.stdin.write(data)
         except (BrokenPipeError, OSError): pass
@@ -349,11 +367,25 @@ def tables_from_pdf(data):
             except OSError: pass
     feeder = threading.Thread(target=feed, daemon=True); feeder.start()
     raw = p.stdout.read(MAX_PDF_BYTES + 1); cut = len(raw) > MAX_PDF_BYTES
-    if cut: _kill_tree(p)
+    if cut: _kill_tree(p, pgid)
     p.stdout.close()   # the pipe outlives the read without this: gc would close it with a ResourceWarning
     p.wait(); timer.cancel()
-    err_tmp.seek(0, os.SEEK_END); esz = err_tmp.tell(); err_tmp.seek(max(0, esz - 4096))
-    err_text = err_tmp.read().decode("utf-8", "replace").strip(); err_tmp.close()
+    if err_thread is not None:
+        err_thread.join(5)   # EOF follows process exit; 5 s is generous for a 4 KB tail
+        if err_thread.is_alive():   # a backgrounded grandchild inherited the stderr pipe and holds it open (cyber v0.3.28): kill the whole captured group so the pipe EOFs and the drain exits - the grandchild must not outlive the call on the success path either (cyber v0.3.29)
+            _kill_tree(p, pgid)
+            err_thread.join(5)
+            if err_thread.is_alive():   # last resort: force our end shut (a blocked pipe read may not wake on EBADF, but the daemon drain never touches the tail after this)
+                try: os.close(p.stderr.fileno())
+                except Exception: pass
+                err_thread.join(5)
+        if not err_thread.is_alive():   # close() on a pipe a blocked reader holds would wait on the BufferedReader lock forever, pinning the worker past PDF_TIMEOUT
+            try: p.stderr.close()
+            except Exception: pass   # already force-closed above
+    else:
+        try: p.stderr.close()
+        except Exception: pass   # a mock without a stderr pipe
+    err_text = bytes(err_tail).decode("utf-8", "replace").strip()
     rc_err = _pdf_rc_error(p.returncode, err_text)
     if rc_err is not None: raise rc_err
     if p.returncode not in (0, None) and not cut and not raw:
