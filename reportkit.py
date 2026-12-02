@@ -6,7 +6,7 @@ import base64, calendar, csv, decimal, hashlib, io, json, math, os, re, statisti
 import xml.etree.ElementTree as ET
 import signal
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.23"
+__version__ = "0.3.24"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -314,8 +314,12 @@ def tables_from_pdf(data):
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     import threading
     try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **({"start_new_session": True} if os.name == "posix" else {}))   # memory and CPU of the converter are bounded
-    except FileNotFoundError: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # the exec never happened
-    except PermissionError: raise ValueError("could not start pdftotext: permission denied. Poppler may be installed but not executable - check permissions and PATH.")   # NOT a missing Poppler (Pally)
+    except FileNotFoundError as e:
+        if getattr(e, "filename", None) == "/bin/sh": raise ValueError("could not start /bin/sh to run pdftotext: no such file. PDF import needs a POSIX shell plus poppler's 'pdftotext'.")   # the SHELL is missing, not pdftotext (Pally v0.3.24)
+        raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # the exec never happened
+    except PermissionError as e:
+        if getattr(e, "filename", None) == "/bin/sh": raise ValueError("could not start /bin/sh to run pdftotext: permission denied. PDF import needs an executable POSIX shell plus poppler's 'pdftotext'.")   # the SHELL cannot run, not pdftotext (Pally v0.3.24)
+        raise ValueError("could not start pdftotext: permission denied. Poppler may be installed but not executable - check permissions and PATH.")   # NOT a missing Poppler (Pally)
     except OSError as e: raise ValueError("could not start pdftotext: " + (str(e)[:100] or type(e).__name__))   # report the real startup cause, never a blanket missing-Poppler
     timed_out = []
     timer = threading.Timer(PDF_TIMEOUT, lambda: (timed_out.append(1), _kill_tree(p))); timer.start()
@@ -723,7 +727,7 @@ def to_markdown(a, title):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Make a self-contained HTML report from a data file")
     ap.add_argument("--version", action="version", version="reportkit " + __version__); ap.add_argument("file"); ap.add_argument("-o", "--out", default=None); ap.add_argument("--title"); ap.add_argument("--sheet", help="sheet/table name when the file has several"); ap.add_argument("--md", action="store_true", help="also write a Markdown summary"); ap.add_argument("--date", help="date column for the monthly chart"); ap.add_argument("--measure", help="number column for the monthly chart"); ap.add_argument("--agg", choices=["sum", "mean", "max", "min", "count"], help="monthly aggregation (default: sum)")
-    ap.add_argument("--decimal", choices=["auto", "comma", "dot"], default="auto", help="decimal separator for number parsing: auto-detect per column (default), force comma, or force dot"); ap.add_argument("--hide-name", action="store_true", help="do not print the source file name in the report")
+    ap.add_argument("--decimal", choices=["auto", "comma", "dot"], default="auto", help="decimal separator for number parsing: auto-detect per column (default), force comma, or force dot"); ap.add_argument("--hide-name", action="store_true", help="do not print the source file name in the report or use it for the default output name")
     a = ap.parse_args(argv)
     try:
         with open(a.file, "rb") as fh: raw = fh.read(MAX_INPUT + 1)   # never read more than the cap
@@ -740,7 +744,14 @@ def main(argv=None):
             if a.date and kinds.get(a.date) != "date": sys.exit(f'no date column named "{a.date}". Columns: ' + ", ".join(f"{k} ({v})" for k, v in kinds.items()))
             if a.measure and kinds.get(a.measure) != "number": sys.exit(f'no number column named "{a.measure}". Columns: ' + ", ".join(f"{k} ({v})" for k, v in kinds.items()))
             res["trend_opts"] = (a.date, a.measure, a.agg or "sum")
-        out = a.out or os.path.splitext(a.file)[0] + "_report.html"
+        out = a.out or (os.path.join(os.path.dirname(a.file), "report.html") if a.hide_name   # neutral default: the source name must not leak into the output file name either (cyber)
+                        else os.path.splitext(a.file)[0] + "_report.html")
+        if a.out is None and a.hide_name:   # default-named outputs are never overwritten: two hidden sources in one dir both keep their report (cyber v0.3.24). An explicit -o keeps its overwrite behavior.
+            stem = os.path.join(os.path.dirname(a.file), "report"); n = 0
+            while True:
+                n += 1
+                cand = stem + ("" if n == 1 else "-%d" % n)
+                if not os.path.exists(cand + ".html") and not os.path.exists(cand + ".md"): out = cand + ".html"; break
         page = render(res, title); mdtext = to_markdown(res, title) if a.md else None
     except (ValueError, OSError, KeyError, IndexError, StopIteration, csv.Error, zipfile.BadZipFile, RecursionError, MemoryError, json.JSONDecodeError, ET.ParseError, OverflowError) as e:
         sys.exit(f"could not read this file: {str(e)[:150] or type(e).__name__}")
