@@ -234,6 +234,24 @@ class T(unittest.TestCase):
         self.assertLess(time.time() - t0, 20)
         self.assertIn("was stopped", out["text"].note); self.assertIn("partial", out["text"].note); self.assertIn("took longer than", out["text"].note)   # never a silent partial
         self.assertIn(["1", "1", "partial first line"], [list(x) for x in out["text"]])
+    def test_pdf_stderr_grandchild_cannot_pin_the_worker(self):
+        # cyber v0.3.28: a PATH-substituted pdftotext that backgrounds a child inheriting the STDERR pipe and exits 0
+        # used to pin the worker indefinitely: the leader is reaped, getpgid fails, the grandchild survives, the drain
+        # thread blocks in read, and p.stderr.close() then blocked on the BufferedReader lock forever.
+        if os.name != "posix": self.skipTest("process-group behaviour is POSIX-only")
+        import time
+        d = wrapper_dir_or_skip(self, "pdftotext", "#!/bin/sh\nsh -c 'sleep 30' >/dev/null &\nprintf 'done\\n'\nexit 0\n")   # grandchild holds ONLY the stderr pipe
+        old_path = os.environ.get("PATH", "")
+        import threading as _th
+        os.environ["PATH"] = d + os.pathsep + old_path; t0 = time.time(); before = len(_th.enumerate())
+        try: out = r.tables_from_pdf(b"%PDF-1.4 fake")
+        finally: os.environ["PATH"] = old_path
+        self.assertLess(time.time() - t0, 12)   # the group kill EOFs the pipe: one 5 s join cap, never a pin (cyber v0.3.29)
+        self.assertIn(["1", "1", "done"], [list(x) for x in out["text"]])
+        time.sleep(1)
+        self.assertLessEqual(len(_th.enumerate()), before)   # the drain thread is gone after return
+        left = [p for p in os.listdir("/proc") if p.isdigit() and b"sleep" in open("/proc/%s/cmdline" % p, "rb").read().replace(b"\x00", b" ") and b" 30 " in open("/proc/%s/cmdline" % p, "rb").read().replace(b"\x00", b" ")]
+        self.assertEqual(left, [])   # the pipe-holding grandchild was reaped with the group, not left running
     def test_pdf_startup_errors_are_reported_accurately(self):
         # Pally: every subprocess startup error used to come out as "missing Poppler". Each cause gets its own message.
         import subprocess
@@ -837,6 +855,11 @@ class PdfRcClassification(unittest.TestCase):
         self.assertIn("could not be executed", str(E(126, "/bin/sh: 1: pdftotext: Permission denied")))
         self.assertIn("(exit 126)", str(E(126, "pdftotext: cannot map font file")))
         self.assertIn("(exit 127)", str(E(127, "")))   # empty stderr: no shell phrasing, no shell verdict
+        # Pally v0.3.28: converter diagnostics that merely CONTAIN the shell's words never earn the shell's verdict
+        self.assertIn("(exit 127)", str(E(127, "pdftotext: Syntax Error: font 'Wingdings' not found"))); self.assertNotIn("needs poppler", str(E(127, "pdftotext: Syntax Error: font 'Wingdings' not found")).lower())
+        self.assertIn("(exit 126)", str(E(126, "pdftotext: I/O Error: couldn't open file '/tmp/a b.pdf': Permission denied"))); self.assertNotIn("could not be executed", str(E(126, "pdftotext: I/O Error: couldn't open file '/tmp/a b.pdf': Permission denied")))
+        self.assertIn("needs poppler", str(E(127, "sh: 1: pdftotext: not found\nother noise follows")).lower())   # the shell line does not have to be the last one
+        self.assertIn("needs poppler", str(E(127, "csh: pdftotext: Command not found.")).lower())   # csh capitalization and trailing period
         self.assertIsNone(E(1, "Syntax Error: blah"))   # other codes are not classified here
     def test_loader_failure_end_to_end(self):
         d = wrapper_dir_or_skip(self, "pdftotext", "#!/bin/sh\necho 'pdftotext: error while loading shared libraries: libpoppler.so.999: cannot open shared object file' >&2\nexit 127\n")
