@@ -5,7 +5,7 @@ Zero third-party dependencies (Python 3.10+). Ideas credited in NOTICE.md."""
 import base64, calendar, csv, decimal, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.15"
+__version__ = "0.3.16"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -118,8 +118,7 @@ def _col_index(ref):
     if not m: return None
     idx = 0
     for ch in m.group(1): idx = idx * 26 + ord(ch) - 64
-    if idx > MAX_COLS: raise ValueError(f"sheet has more than {MAX_COLS} columns")
-    return idx - 1
+    return idx - 1   # callers cap at MAX_COLS: cells past the cap are skipped with a note, never an error
 
 def _shared_strings(z):
     out = []; st = {"in_t": False, "cur": [], "clen": 0, "clipped": False}
@@ -186,7 +185,7 @@ def _xl_serial(v):
     return d.date().isoformat() if x == int(x) else d.strftime("%Y-%m-%d %H:%M")
 
 def _sheet_grid(z, path, ss, date_styles=frozenset()):
-    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "s": None, "buf": None, "blen": 0, "tag": None, "seen": 0, "width": 0, "clipped": False}
+    grid = Grid(); st = {"cells": None, "ref": None, "t": None, "s": None, "buf": None, "blen": 0, "tag": None, "seen": 0, "width": 0, "clipped": False, "over_cols": None}
     def start(n, a):
         if n == "row": st["cells"] = {}
         elif n == "c": st["ref"], st["t"], st["s"], st["buf"], st["blen"] = a.get("r"), a.get("t"), a.get("s"), None, 0
@@ -199,6 +198,9 @@ def _sheet_grid(z, path, ss, date_styles=frozenset()):
         if n in ("v", "t"): st["tag"] = None if n == "v" else st["tag"]
         if n == "c" and st["cells"] is not None and st["buf"] is not None:
             i = _col_index(st["ref"])
+            if i is not None and i >= MAX_COLS:
+                st["over_cols"] = st["over_cols"] or st["ref"]   # warn and truncate, never error (a corrupt or huge sheet must not kill the report)
+                i = None
             if i is not None:
                 val = "".join(st["buf"])[:5000]
                 if st["t"] == "s":
@@ -217,6 +219,7 @@ def _sheet_grid(z, path, ss, date_styles=frozenset()):
     stream_xml(z, path, start, end, chars)
     if st["seen"] > len(grid): grid.note = f"Only the first {len(grid) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
     if st["clipped"]: grid.clipped = True
+    if st["over_cols"]: grid.note = (grid.note + f" Only the first {MAX_COLS:,} columns were loaded (cell {st['over_cols']} is beyond the limit).").strip()
     return grid
 
 def tables_from_xlsx(data):
@@ -436,8 +439,13 @@ def analyse(grid, name, decimal=None):
     if len(grid) < 2: raise ValueError("need at least one data row")
     names = []
     for h in grid[0]: names.append(clean_name(h, names))
-    extra_cells = sum(1 for r in grid[1:] if len(r) > len(names))
-    if extra_cells: notes.append(f"{extra_cells} row(s) had more cells than the header; the extra cells were dropped.")
+    widest = max((len(r) for r in grid[1:]), default=0)
+    if widest > len(names):   # ragged rows: WIDEN with generated column names - the extra cells are data, never silently dropped
+        extra_cells = sum(1 for r in grid[1:] if len(r) > len(names))
+        for k in range(len(names) + 1, min(widest, MAX_COLS) + 1): names.append(clean_name(f"col_{k}", names))   # no header text existed for these
+        notes.append(f"{extra_cells} row(s) had more cells than the header; the report widened to {len(names)} columns and kept every extra cell (new columns named col_*).")
+        if widest > MAX_COLS: notes.append(f"Only the first {MAX_COLS:,} columns were loaded; cells beyond that were dropped.")
+        names = names[:MAX_COLS]
     rows = [(r + [""] * (len(names) - len(r)))[:len(names)] for r in grid[1:]]
     cols = []
     if len(names) > 300: notes.append(f"{len(names)} columns found. Only the first 300 are profiled.")
@@ -445,7 +453,10 @@ def analyse(grid, name, decimal=None):
         raw = [str(r[i]).strip() for r in rows]; vals = [v for v in raw if v != ""]
         c = {"name": n, "n": len(rows), "missing": len(rows) - len(vals), "distinct": len(set(vals))}
         dc = True if decimal == "comma" else (False if decimal == "dot" else column_decimal_comma(vals))
-        f = num_eu if dc else num
+        if decimal == "dot":   # a forced dot locale is strict: a decimal-comma shape like 1,25 is refused, not re-read as 1.25
+            f = lambda v: None if decimal_comma_shape(v) else num(v)
+        else:
+            f = num_eu if dc else num
         if vals and all(f(v) is not None for v in vals):
             if all(_exact(v, dc) is not None for v in vals):
                 c["kind"] = "number"; c["vals"] = [_exact(v, dc) for v in vals]; c["raw"] = [_exact(v, dc) if v != "" else None for v in raw]
@@ -472,11 +483,15 @@ def analyse(grid, name, decimal=None):
                     elif "," in s: w = f'"{s}" has commas that fit no known number pattern'
                     else: w = f'"{s}" is not a number'
                     notes.append(f"Column {n} mixes numbers and other values ({w}); it is kept as text so nothing is misread.")
+                    if decimal == "dot" and any(decimal_comma_shape(v) for v in bad): notes.append(f'Column {n}: under a forced --decimal dot, decimal-comma shapes like "1,25" are refused. Re-run with --decimal comma if the comma is a decimal mark.')
                 else:   # nothing parses: warn only when every value looks like a number that failed
                     under = [v for v in vals if re.fullmatch(r"[+-]?[\d.]+[eE]-\d+", str(v).strip())]
                     malc = [v for v in vals if "," in str(v)]
                     if under and len(under) == len(vals): notes.append(f'Column {n} is kept as text: values like "{str(under[0]).strip()}" are smaller than a float can hold (they would read as zero).')
                     elif malc and len(malc) == len(vals): notes.append(f'Column {n} is kept as text: values like "{str(malc[0]).strip()}" have commas that fit no known number pattern.')
+                    if decimal == "dot":
+                        sh = [v for v in vals if decimal_comma_shape(v)]
+                        if sh: notes.append(f'Column {n}: values like "{str(sh[0]).strip()}" have a decimal-comma shape, which --decimal dot refuses; the column is kept as text so nothing is misread. Re-run with --decimal comma if the comma is a decimal mark.')
         if c["kind"] == "number":
             try: math.fsum(c["vals"])
             except OverflowError: notes.append(f"Column {n} has values so large that their total cannot be held in a float: sums may show as inf. The mean is still exact.")
@@ -683,7 +698,7 @@ def to_markdown(a, title):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Make a self-contained HTML report from a data file")
     ap.add_argument("--version", action="version", version="reportkit " + __version__); ap.add_argument("file"); ap.add_argument("-o", "--out", default=None); ap.add_argument("--title"); ap.add_argument("--sheet", help="sheet/table name when the file has several"); ap.add_argument("--md", action="store_true", help="also write a Markdown summary"); ap.add_argument("--date", help="date column for the monthly chart"); ap.add_argument("--measure", help="number column for the monthly chart"); ap.add_argument("--agg", choices=["sum", "mean", "max", "min", "count"], help="monthly aggregation (default: sum)")
-    ap.add_argument("--decimal", choices=["auto", "comma", "dot"], default="auto", help="decimal separator for number parsing: auto-detect per column (default), force comma, or force dot")
+    ap.add_argument("--decimal", choices=["auto", "comma", "dot"], default="auto", help="decimal separator for number parsing: auto-detect per column (default), force comma, or force dot"); ap.add_argument("--hide-name", action="store_true", help="do not print the source file name in the report")
     a = ap.parse_args(argv)
     try:
         with open(a.file, "rb") as fh: raw = fh.read(MAX_INPUT + 1)   # never read more than the cap
@@ -693,6 +708,7 @@ def main(argv=None):
         key = a.sheet if a.sheet else next(iter(tables))
         title = a.title or os.path.splitext(os.path.basename(a.file))[0].replace("_", " ").title() + " report"
         res = analyse(tables[key], os.path.basename(a.file) + (f" / {key}" if key else ""), decimal=None if a.decimal == "auto" else a.decimal)
+        if a.hide_name: res["name"] = "(source name hidden)"
         if a.date or a.measure or a.agg:
             kinds = {c["name"]: c["kind"] for c in res["cols"]}
             if a.date and kinds.get(a.date) != "date": sys.exit(f'no date column named "{a.date}". Columns: ' + ", ".join(f"{k} ({v})" for k, v in kinds.items()))
