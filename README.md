@@ -39,7 +39,7 @@ Every cut is reported in a yellow box at the top of the report (and nothing is c
 
 Ragged CSV rows (more cells than the header) are never dropped: the report widens to the widest row, names the new columns `col_*`, and says so. A spreadsheet cell past column 1,000 is skipped with a note, never an error.
 
-The report embeds the source file name and the data itself (it is a self-contained HTML file). Pass `--hide-name` to keep the file name out of the report; the data is the report, so share it only where the data may go. A forced `--decimal dot` is strict: decimal-comma shapes like `1,25` stay text with a note instead of being re-read as `1.25` (auto mode still reads them, also with a note). The contract: the strictness is ReportKit's own, layered on top of the shared parser - `numparse.py` stays byte-identical across DataLens, ReportKit and DiffSheet and keeps its locale-auto behavior; only a forced `--decimal dot` in ReportKit refuses decimal-comma shapes (`1,25`, `0,001`).
+The report embeds the source file name and the data itself (it is a self-contained HTML file). Pass `--hide-name` to hide the file NAME only: it never hides the data. The data is the report, so share it only where the data may go. A forced `--decimal dot` is strict: decimal-comma shapes like `1,25` stay text with a note instead of being re-read as `1.25` (auto mode still reads them, also with a note). The contract: the strictness is ReportKit's own, layered on top of the shared parser - `numparse.py` stays byte-identical across DataLens, ReportKit and DiffSheet and keeps its locale-auto behavior; only a forced `--decimal dot` in ReportKit refuses decimal-comma shapes (`1,25`, `0,001`).
 
 ## Limits
 
@@ -53,7 +53,7 @@ The report embeds the source file name and the data itself (it is a self-contain
 python3 test.py     # the full suite: large input, spreadsheet, PDF (generated in the test, incl. a real pdftotext timeout), partial months, every truncation warning, byte caps
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same tests plus the shared number-parser suites (`test_numparse`, `test_numparse_diff`, `test_hard`) on Python 3.10, 3.12 and 3.13 (3.9 cannot be installed on the GitHub runner) with poppler installed, so the PDF tests really run there. Python 3.10+ is required. Locally the PDF tests are skipped when `pdftotext` is missing.
+CI (`.github/workflows/ci.yml`) runs the same tests plus the shared number-parser suites (`test_numparse`, `test_numparse_diff`, `test_hard`) on Python 3.10, 3.12 and 3.13 (3.9 cannot be installed on the GitHub runner) with poppler installed, so the PDF tests really run there. Python 3.10+ is required. Locally the PDF tests are skipped when `pdftotext` is missing. `fuzz_targets.py` (with the vendored `fuzz.py`) is a coverage-guided fuzz harness for the readers; it is a development tool, not part of the reviewed CI suite.
 
 ## License
 
