@@ -672,4 +672,27 @@ class PallyV0318(unittest.TestCase):
             self.assertEqual([f for f in os.listdir(td) if f.startswith(".reportkit-")], [])   # temp cleaned up
             self.assertTrue(os.path.exists(out))
 
+class PallyV0319(unittest.TestCase):
+    """Pally v0.3.18 round: data-contract example must parse, output-path errors must be clean."""
+
+    def test_data_contract_example_csv_parses_to_five_fields(self):
+        import csv, re
+        doc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs", "DATA_CONTRACT.md"), encoding="utf-8").read()
+        sec = doc.split("## findings.csv", 1)[1]   # the findings example, not an earlier sample
+        block = re.search(r"```csv\n(.*?)```", sec, re.S)
+        self.assertIsNotNone(block)
+        rows = list(csv.reader(io.StringIO(block.group(1))))
+        self.assertEqual(rows[0], ["severity", "code", "message", "page", "fix"])
+        for row in rows[1:]:
+            self.assertEqual(len(row), 5, row)   # an unquoted comma in the example used to make 6
+
+    def test_output_path_failure_is_a_clean_error(self):
+        import contextlib
+        src = os.path.join(tempfile.mkdtemp(), "in.csv")
+        open(src, "w").write("a,b\n1,2\n")
+        with self.assertRaises(SystemExit) as cm:
+            r.main([src, "-o", "/no/such/dir-xyz/report.html"])
+        self.assertIn("could not write the report", str(cm.exception.code))   # one concise line, no traceback
+        self.assertNotIn("Traceback", str(cm.exception.code))
+
 if __name__ == "__main__": unittest.main()
