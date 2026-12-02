@@ -165,6 +165,12 @@ class T(unittest.TestCase):
         page = Path(out).read_text(encoding="utf-8"); mdt = Path(os.path.splitext(out)[0] + ".md").read_text(encoding="utf-8")
         self.assertNotIn("secret_client_data", page); self.assertIn("(source name hidden)", page)
         self.assertNotIn("secret_client_data", mdt)
+        # the derived title is the file name transformed: it must not leak into the <title> metadata, the H1 or the Markdown either (Pally)
+        self.assertNotIn("Secret Client Data", page); self.assertNotIn("Secret Client Data", mdt)
+        self.assertIn("<title>Data report</title>", page); self.assertIn("<h1>Data report</h1>", page)
+        self.assertTrue(mdt.startswith("# Data report\n"))
+        r.main([f, "-o", out, "--title", "Q3 figures", "--hide-name"])   # an explicit title still wins
+        self.assertIn("<title>Q3 figures</title>", Path(out).read_text(encoding="utf-8"))
         r.main([f, "-o", out, "--hide-name"]); self.assertNotIn("secret_client_data", Path(out).read_text(encoding="utf-8"))
         r.main([f, "-o", out]); self.assertIn("secret_client_data.csv", Path(out).read_text(encoding="utf-8"))   # default keeps the name
     def test_json_clip_is_noted(self):
@@ -206,9 +212,7 @@ class T(unittest.TestCase):
         # a wrapper 'pdftotext' whose child keeps the stdout pipe open: killing only the direct child would block the read forever (cyber). The process-group kill must end both.
         if os.name != "posix": self.skipTest("process-group kill is POSIX-only")
         import time
-        d = tempfile.mkdtemp()
-        Path(d, "pdftotext").write_text("#!/bin/sh\nsleep 600\n")   # the wrapper waits on a child that inherits the stdout pipe
-        os.chmod(os.path.join(d, "pdftotext"), 0o755)
+        d = wrapper_dir_or_skip(self, "pdftotext", "#!/bin/sh\nsleep 600\n")   # the wrapper waits on a child that inherits the stdout pipe
         old_path, old_t = os.environ.get("PATH", ""), r.PDF_TIMEOUT
         os.environ["PATH"] = d + os.pathsep + old_path; r.PDF_TIMEOUT = 1; t0 = time.time()
         try:
@@ -217,6 +221,54 @@ class T(unittest.TestCase):
         finally: os.environ["PATH"] = old_path; r.PDF_TIMEOUT = old_t
         self.assertIn("was stopped", msg)   # timed out with no output: disclosed, not hung
         self.assertLess(time.time() - t0, 20)   # pre-fix this read never returns
+    def test_pdf_partial_then_timeout_is_noted(self):
+        # cyber's v0.3.23 scenario, pinned: a wrapper prints one line then sleeps - the partial text MUST come back with a visible timeout note.
+        if os.name != "posix": self.skipTest("process-group kill is POSIX-only")
+        import time
+        d = wrapper_dir_or_skip(self, "pdftotext", "#!/bin/sh\nprintf 'partial first line\\n'\nsleep 600\n")
+        old_path, old_t = os.environ.get("PATH", ""), r.PDF_TIMEOUT
+        os.environ["PATH"] = d + os.pathsep + old_path; r.PDF_TIMEOUT = 1; t0 = time.time()
+        try: out = r.tables_from_pdf(b"%PDF-1.4 fake")
+        finally: os.environ["PATH"] = old_path; r.PDF_TIMEOUT = old_t
+        self.assertLess(time.time() - t0, 20)
+        self.assertIn("was stopped", out["text"].note); self.assertIn("partial", out["text"].note)   # never a silent partial
+        self.assertIn(["1", "1", "partial first line"], [list(x) for x in out["text"]])
+    def test_pdf_startup_errors_are_reported_accurately(self):
+        # Pally: every subprocess startup error used to come out as "missing Poppler". Each cause gets its own message.
+        import subprocess
+        class FakePipe:
+            def write(self, b): pass
+            def close(self): pass
+        class FakeP:
+            def __init__(s, *a, **k): s.stdin = FakePipe(); s.stdout = s; s.returncode = k.get("rc", 0)
+            def close(s): pass
+            def read(s, n=-1): return b""
+            def kill(s): pass
+            def wait(s): return s.returncode
+        old = subprocess.Popen
+        try:
+            def boom(*a, **k): raise PermissionError("nope")
+            subprocess.Popen = boom
+            try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
+            except ValueError as e:
+                self.assertIn("permission denied", str(e)); self.assertNotIn("needs poppler", str(e).lower())
+            def boom2(*a, **k): raise FileNotFoundError("gone")
+            subprocess.Popen = boom2
+            try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
+            except ValueError as e: self.assertIn("needs poppler", str(e).lower())
+            def boom3(*a, **k): raise OSError("weird startup state")
+            subprocess.Popen = boom3
+            try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
+            except ValueError as e:
+                self.assertIn("weird startup state", str(e)); self.assertNotIn("needs poppler", str(e).lower())
+            subprocess.Popen = lambda *a, **k: FakeP(rc=126)
+            try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
+            except ValueError as e:
+                self.assertIn("could not be executed", str(e)); self.assertNotIn("needs poppler", str(e).lower())
+            subprocess.Popen = lambda *a, **k: FakeP(rc=127)
+            try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
+            except ValueError as e: self.assertIn("needs poppler", str(e).lower())
+        finally: subprocess.Popen = old
     def test_ragged_rows_count_real_cells(self):
         wide_row = ",".join(["x"] * 500)
         g = r.rows_from_csv(("a\n" + (wide_row + "\n") * 5000).encode())
@@ -313,6 +365,21 @@ def make_big_pdf(pages):
     return out + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n".encode()
 
 HAVE_PDFTOTEXT = subprocess.run(["which", "pdftotext"], capture_output=True).returncode == 0
+
+
+def wrapper_dir_or_skip(case, name, body):
+    """Write an executable test wrapper into a temp dir and PROVE this environment can run it through the same
+    /bin/sh -c 'exec name' path the converter uses (some CI mounts are noexec or sanitize PATH). Skip with a reason
+    instead of failing with a misleading converter error when the wrapper cannot run (Pally)."""
+    d = tempfile.mkdtemp()
+    Path(d, name).write_text(body)
+    os.chmod(os.path.join(d, name), 0o755)
+    Path(d, "rkprobe").write_text("#!/bin/sh\nexit 42\n")
+    os.chmod(os.path.join(d, "rkprobe"), 0o755)
+    env = {**os.environ, "PATH": d + os.pathsep + os.environ.get("PATH", "")}
+    rc = subprocess.run(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec rkprobe"], env=env, capture_output=True).returncode
+    if rc != 42: case.skipTest("this environment cannot execute test wrapper scripts from the temp dir")
+    return d
 class Headers(unittest.TestCase):
     def test_many_number_columns_say_correlations_are_capped(self):
         hdr = ",".join(f"n{i}" for i in range(21))
