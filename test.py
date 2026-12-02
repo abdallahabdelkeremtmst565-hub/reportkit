@@ -272,13 +272,14 @@ class T(unittest.TestCase):
             try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
             except ValueError as e:
                 self.assertIn("weird startup state", str(e)); self.assertNotIn("needs poppler", str(e).lower())
-            subprocess.Popen = lambda *a, **k: FakeP(rc=126)
+            subprocess.Popen = lambda *a, **k: FakeP(rc=126)   # no stderr at all: NOT the shell's words, so not a shell verdict (Pally v0.3.25)
             try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
             except ValueError as e:
-                self.assertIn("could not be executed", str(e)); self.assertNotIn("needs poppler", str(e).lower())
+                self.assertIn("(exit 126)", str(e)); self.assertNotIn("could not be executed", str(e)); self.assertNotIn("needs poppler", str(e).lower())
             subprocess.Popen = lambda *a, **k: FakeP(rc=127)
             try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
-            except ValueError as e: self.assertIn("needs poppler", str(e).lower())
+            except ValueError as e:
+                self.assertIn("(exit 127)", str(e)); self.assertNotIn("needs poppler", str(e).lower())   # empty stderr never earns the missing-Poppler message
         finally: subprocess.Popen = old
     def test_ragged_rows_count_real_cells(self):
         wide_row = ",".join(["x"] * 500)
@@ -825,4 +826,83 @@ class PallyV0324(unittest.TestCase):
         r.main([f])
         self.assertTrue(os.path.exists(os.path.join(d, "quarterly_sales_report.html")))   # the derived name stays
         self.assertFalse(os.path.exists(os.path.join(d, "report.html")))
+class PdfRcClassification(unittest.TestCase):
+    """Pally v0.3.25: exit 126/127 is classified by the stderr text, never by the return code alone."""
+    def test_matrix(self):
+        E = r._pdf_rc_error
+        self.assertIn("needs poppler", str(E(127, "/bin/sh: 1: pdftotext: not found")).lower())   # dash
+        self.assertIn("needs poppler", str(E(127, "bash: line 1: pdftotext: command not found")).lower())   # bash
+        e = E(127, "pdftotext: error while loading shared libraries: libpoppler.so.123: cannot open shared object file: No such file or directory")
+        self.assertIn("shared library", str(e)); self.assertNotIn("needs poppler", str(e).lower())   # poppler is INSTALLED but broken
+        self.assertIn("could not be executed", str(E(126, "/bin/sh: 1: pdftotext: Permission denied")))
+        self.assertIn("(exit 126)", str(E(126, "pdftotext: cannot map font file")))
+        self.assertIn("(exit 127)", str(E(127, "")))   # empty stderr: no shell phrasing, no shell verdict
+        self.assertIsNone(E(1, "Syntax Error: blah"))   # other codes are not classified here
+    def test_loader_failure_end_to_end(self):
+        d = wrapper_dir_or_skip(self, "pdftotext", "#!/bin/sh\necho 'pdftotext: error while loading shared libraries: libpoppler.so.999: cannot open shared object file' >&2\nexit 127\n")
+        old = os.environ.get("PATH", ""); os.environ["PATH"] = d + os.pathsep + old
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p = os.path.join(td, "x.pdf"); open(p, "wb").write(b"%PDF-1.4 fake")
+                res = subprocess.run([sys.executable, "reportkit.py", p], capture_output=True, text=True)
+        finally: os.environ["PATH"] = old
+        self.assertIn("shared library", res.stderr + res.stdout); self.assertNotIn("needs poppler", (res.stderr + res.stdout).lower())
+
+class HideNameConcurrentWrites(unittest.TestCase):
+    """Pally v0.3.25: the default-name reservation is atomic (O_EXCL) - concurrent --hide-name runs never share a name."""
+    def test_concurrent_hidden_runs_all_get_their_own_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            procs = []
+            for i in range(4):
+                p = os.path.join(td, "src%d.csv" % i); open(p, "w").write("city\nmarker%d\n" % i)
+                procs.append(subprocess.Popen([sys.executable, os.path.abspath("reportkit.py"), p, "--hide-name"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=td))
+            outs = [pr.communicate()[0] for pr in procs]
+            for pr, o in zip(procs, outs): self.assertEqual(pr.returncode, 0, o)
+            names = sorted(f for f in os.listdir(td) if f.startswith("report"))
+            self.assertEqual(names, ["report-2.html", "report-3.html", "report-4.html", "report.html"])   # four runs, four files, nothing overwritten
+            found = set()
+            for f in names:
+                body = open(os.path.join(td, f)).read()
+                for i in range(4):
+                    if "marker%d" % i in body: found.add(i)
+            self.assertEqual(found, {0, 1, 2, 3})   # every source landed in its own report
+    def test_failed_run_burns_no_name(self):   # cyber v0.3.26: a 0-byte placeholder must not survive a failed run
+        import unittest.mock as mock
+        import reportkit as r
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "s.csv"); open(p, "w").write("city\ncairo\n")
+            with mock.patch.object(r, "render", side_effect=MemoryError("forced")):   # failure BEFORE the reservation
+                try: r.main([p, "--hide-name"]); self.fail("no exit")
+                except SystemExit: pass
+            self.assertEqual([f for f in os.listdir(td) if f.startswith("report")], [])
+            with mock.patch.object(os, "replace", side_effect=OSError(28, "No space left on device")):   # failure AFTER the reservation
+                try: r.main([p, "--hide-name"]); self.fail("no exit")
+                except SystemExit: pass
+            self.assertEqual([f for f in os.listdir(td) if f.startswith("report")], [])   # the placeholder was freed
+            res = subprocess.run([sys.executable, os.path.abspath("reportkit.py"), p, "--hide-name"], capture_output=True, text=True, cwd=td)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("report.html", os.listdir(td))   # the next good run still gets report.html, not report-2
+    def test_md_sidecar_failure_keeps_the_html(self):   # cyber v0.3.27: a failed .md write must not delete the committed report, and the message must name the .md
+        import unittest.mock as mock
+        import reportkit as r, tempfile as _tf
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "s.csv"); open(p, "w").write("city\ncairo\n")
+            real = _tf.mkstemp; calls = [0]
+            def flaky(*a, **k):
+                calls[0] += 1
+                if calls[0] > 1: raise OSError(28, "No space left on device")
+                return real(*a, **k)
+            with mock.patch.object(r.tempfile, "mkstemp", side_effect=flaky):
+                try: r.main([p, "--hide-name", "--md"]); self.fail("no exit")
+                except SystemExit as se: msg = str(se)
+            self.assertTrue(os.path.getsize(os.path.join(td, "report.html")) > 0)   # the committed HTML survives
+            self.assertNotIn("report.md", os.listdir(td))
+            self.assertIn("report.md", msg); self.assertIn("No space", msg)   # the error truthfully names the .md sidecar
+    def test_failed_write_frees_the_reserved_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "s.csv"); open(p, "w").write("city\ncairo\n")
+            res = subprocess.run([sys.executable, os.path.abspath("reportkit.py"), p, "--hide-name", "--md"], capture_output=True, text=True, cwd=td)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(sorted(f for f in os.listdir(td) if f.startswith("report")), ["report.html", "report.md"])
+
 if __name__ == "__main__": unittest.main()
