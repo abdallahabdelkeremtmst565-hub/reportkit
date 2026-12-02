@@ -50,7 +50,7 @@ The report embeds the source file name and the data itself (it is a self-contain
 ## Tests
 
 ```
-python3 test.py     # the full suite: large input, spreadsheet, PDF (generated in the test, incl. a real pdftotext timeout), partial months, every truncation warning, byte caps
+python3 test.py     # the full suite: large input, spreadsheet, PDF (generated in the test, incl. a real pdftotext timeout and a wrapper script whose child holds the pipe), partial months, every truncation warning, byte caps
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same tests plus the shared number-parser suites (`test_numparse`, `test_numparse_diff`, `test_hard`) on Python 3.10, 3.12 and 3.13 (3.9 cannot be installed on the GitHub runner) with poppler installed, so the PDF tests really run there. Python 3.10+ is required. Locally the PDF tests are skipped when `pdftotext` is missing. `fuzz_targets.py` (with the vendored `fuzz.py`) is a coverage-guided fuzz harness for the readers. CI runs a short bounded pass with a fixed seed (15 seconds per target); longer campaigns stay a local development tool (`python3 fuzz_targets.py --seconds 60`).
