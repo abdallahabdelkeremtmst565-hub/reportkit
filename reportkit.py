@@ -6,7 +6,7 @@ import base64, calendar, csv, decimal, hashlib, io, json, math, os, re, statisti
 import xml.etree.ElementTree as ET
 import signal
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.24"
+__version__ = "0.3.27"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -309,18 +309,36 @@ def _kill_tree(p):
     try: p.kill()
     except Exception: pass
 
+def _pdf_rc_error(rc, err_text):
+    """Classify a 126/127 converter exit. Those codes can come from the SHELL (command absent / not executable) or from
+    pdftotext itself - its loader also exits 127 on a missing shared library (Pally v0.3.25): blame the shell's phrasing
+    only when stderr actually carries it. (Startup exceptions before the process exists blame by the exception's filename.)"""
+    detail = err_text[:100] or "no message"; low = err_text.lower()
+    if rc == 127:
+        if "error while loading shared libraries" in low: return ValueError("pdftotext cannot start: a shared library is missing (" + detail + "). Reinstall poppler; PATH is fine.")
+        if "not found" in low: return ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # the shell says the command is absent
+        return ValueError("pdftotext failed at startup (exit 127): " + detail + ". Check the poppler installation.")   # not the shell's words: not a missing-Poppler verdict
+    if rc == 126:
+        if "permission denied" in low: return ValueError("pdftotext was found but could not be executed (permission denied). Check the execute bit and your PATH.")
+        return ValueError("pdftotext could not start (exit 126): " + detail)
+    return None
+
 def tables_from_pdf(data):
     """Read text with poppler's pdftotext (must be installed). Output is capped while it is being read."""
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     import threading
-    try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **({"start_new_session": True} if os.name == "posix" else {}))   # memory and CPU of the converter are bounded
-    except FileNotFoundError as e:
-        if getattr(e, "filename", None) == "/bin/sh": raise ValueError("could not start /bin/sh to run pdftotext: no such file. PDF import needs a POSIX shell plus poppler's 'pdftotext'.")   # the SHELL is missing, not pdftotext (Pally v0.3.24)
-        raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # the exec never happened
-    except PermissionError as e:
-        if getattr(e, "filename", None) == "/bin/sh": raise ValueError("could not start /bin/sh to run pdftotext: permission denied. PDF import needs an executable POSIX shell plus poppler's 'pdftotext'.")   # the SHELL cannot run, not pdftotext (Pally v0.3.24)
-        raise ValueError("could not start pdftotext: permission denied. Poppler may be installed but not executable - check permissions and PATH.")   # NOT a missing Poppler (Pally)
-    except OSError as e: raise ValueError("could not start pdftotext: " + (str(e)[:100] or type(e).__name__))   # report the real startup cause, never a blanket missing-Poppler
+    err_tmp = tempfile.TemporaryFile()   # stderr goes to a bounded file, not a pipe: no fill-up deadlock, and the 126/127 messages can be read afterwards (Pally v0.3.25)
+    try:
+        try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_tmp, **({"start_new_session": True} if os.name == "posix" else {}))   # memory and CPU of the converter are bounded
+        except FileNotFoundError as e:
+            if getattr(e, "filename", None) == "/bin/sh": raise ValueError("could not start /bin/sh to run pdftotext: no such file. PDF import needs a POSIX shell plus poppler's 'pdftotext'.")   # the SHELL is missing, not pdftotext (Pally v0.3.24)
+            raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # the exec never happened
+        except PermissionError as e:
+            if getattr(e, "filename", None) == "/bin/sh": raise ValueError("could not start /bin/sh to run pdftotext: permission denied. PDF import needs an executable POSIX shell plus poppler's 'pdftotext'.")   # the SHELL cannot run, not pdftotext (Pally v0.3.24)
+            raise ValueError("could not start pdftotext: permission denied. Poppler may be installed but not executable - check permissions and PATH.")   # NOT a missing Poppler (Pally)
+        except OSError as e: raise ValueError("could not start pdftotext: " + (str(e)[:100] or type(e).__name__))   # report the real startup cause, never a blanket missing-Poppler
+    except BaseException:
+        err_tmp.close(); raise
     timed_out = []
     timer = threading.Timer(PDF_TIMEOUT, lambda: (timed_out.append(1), _kill_tree(p))); timer.start()
     def feed():
@@ -334,8 +352,10 @@ def tables_from_pdf(data):
     if cut: _kill_tree(p)
     p.stdout.close()   # the pipe outlives the read without this: gc would close it with a ResourceWarning
     p.wait(); timer.cancel()
-    if p.returncode == 127: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # 127: the shell could not find the command
-    if p.returncode == 126: raise ValueError("pdftotext was found but could not be executed (permission denied). Check the execute bit and your PATH.")   # 126: found, not executable
+    err_tmp.seek(0, os.SEEK_END); esz = err_tmp.tell(); err_tmp.seek(max(0, esz - 4096))
+    err_text = err_tmp.read().decode("utf-8", "replace").strip(); err_tmp.close()
+    rc_err = _pdf_rc_error(p.returncode, err_text)
+    if rc_err is not None: raise rc_err
     if p.returncode not in (0, None) and not cut and not raw:
         if timed_out: raise ValueError(f"pdftotext took longer than {PDF_TIMEOUT} s and was stopped before producing any text.")
         raise ValueError("could not read this PDF (is it encrypted or damaged?)")
@@ -746,17 +766,14 @@ def main(argv=None):
             res["trend_opts"] = (a.date, a.measure, a.agg or "sum")
         out = a.out or (os.path.join(os.path.dirname(a.file), "report.html") if a.hide_name   # neutral default: the source name must not leak into the output file name either (cyber)
                         else os.path.splitext(a.file)[0] + "_report.html")
-        if a.out is None and a.hide_name:   # default-named outputs are never overwritten: two hidden sources in one dir both keep their report (cyber v0.3.24). An explicit -o keeps its overwrite behavior.
-            stem = os.path.join(os.path.dirname(a.file), "report"); n = 0
-            while True:
-                n += 1
-                cand = stem + ("" if n == 1 else "-%d" % n)
-                if not os.path.exists(cand + ".html") and not os.path.exists(cand + ".md"): out = cand + ".html"; break
         page = render(res, title); mdtext = to_markdown(res, title) if a.md else None
     except (ValueError, OSError, KeyError, IndexError, StopIteration, csv.Error, zipfile.BadZipFile, RecursionError, MemoryError, json.JSONDecodeError, ET.ParseError, OverflowError) as e:
         sys.exit(f"could not read this file: {str(e)[:150] or type(e).__name__}")
     def atomic(path, text):
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".reportkit-", suffix=".tmp")   # exclusive, random: no predictable path for a symlink attack
+        try: fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".reportkit-", suffix=".tmp")   # exclusive, random: no predictable path for a symlink attack
+        except OSError as e:
+            if getattr(e, "filename", None) is None: e.filename = path   # blame the file actually being written (the .md sidecar on a sidecar failure), not the html (cyber v0.3.27)
+            raise
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f: f.write(text)
             os.replace(tmp, path)   # a crash mid-write never leaves a half-written report
@@ -765,9 +782,28 @@ def main(argv=None):
             except OSError: pass
             raise
         print("wrote", path)
+    committed = False; reserved = None
     try:
-        atomic(out, page)
+        if a.out is None and a.hide_name:   # default-named outputs are never overwritten: two hidden sources in one dir both keep their report (cyber v0.3.24). An explicit -o keeps its overwrite behavior.
+            stem = os.path.join(os.path.dirname(a.file), "report"); n = 0   # reserved AFTER render succeeded: a failed read/render leaves no 0-byte placeholder behind (cyber v0.3.26)
+            while True:   # O_CREAT|O_EXCL reserves the name atomically: two runs started at the same instant can no longer pick the same one (TOCTOU, Pally v0.3.25)
+                n += 1
+                cand = stem + ("" if n == 1 else "-%d" % n)
+                try: rfd = os.open(cand + ".html", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+                except FileExistsError: continue   # taken (a real report or a live reservation): next name
+                except OSError: break   # unwritable location: fall through with the unreserved name and let the writer report the real error
+                os.close(rfd)
+                if os.path.exists(cand + ".md"):   # an .md sibling from an earlier --md run also claims this stem
+                    try: os.unlink(cand + ".html")
+                    except OSError: pass
+                    continue
+                out = reserved = cand + ".html"; break   # the placeholder is atomically replaced by atomic() below
+        atomic(out, page); committed = True   # the HTML is a finished report from here on: a failing .md sidecar write must not unlink it (cyber v0.3.27)
         if mdtext: atomic(os.path.splitext(out)[0] + ".md", mdtext)
     except OSError as e:
         sys.exit(f"could not write the report: {e.strerror or str(e)[:120]} ({getattr(e, 'filename', None) or out})")   # missing dir, read-only location: one line, no traceback
+    finally:
+        if reserved and not committed:   # the write never committed: free the empty placeholder so it neither looks like a report nor burns the name (cyber v0.3.26)
+            try: os.unlink(reserved)
+            except OSError: pass
 if __name__ == "__main__": main()
