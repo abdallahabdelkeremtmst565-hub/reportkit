@@ -36,6 +36,10 @@ Inputs: `.csv .tsv .xlsx .docx` (tables) `.json` (list of objects) `.pdf` (text 
 
 Every cut is reported in a yellow box at the top of the report (and nothing is cut silently): more than 200,000 rows, more than 2,000,000 cells, more than 1,000 columns (or 1,000 distinct JSON keys), more than 300 columns profiled, cells over 5,000 characters, sheets or tables beyond 50, PDF text beyond 20 MB, partial PDF conversions. Input files over 50 MB are refused before they are read.
 
+Ragged CSV rows (more cells than the header) are never dropped: the report widens to the widest row, names the new columns `col_*`, and says so. A spreadsheet cell past column 1,000 is skipped with a note, never an error.
+
+The report embeds the source file name and the data itself (it is a self-contained HTML file). Pass `--hide-name` to keep the file name out of the report; the data is the report, so share it only where the data may go. A forced `--decimal dot` is strict: decimal-comma shapes like `1,25` stay text with a note instead of being re-read as `1.25` (auto mode still reads them, also with a note).
+
 ## Limits
 
 - Checks are simple on purpose. Treat them as prompts to look closer.
@@ -48,7 +52,7 @@ Every cut is reported in a yellow box at the top of the report (and nothing is c
 python3 test.py     # the full suite: large input, spreadsheet, PDF (generated in the test, incl. a real pdftotext timeout), partial months, every truncation warning, byte caps
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same tests on Python 3.10, 3.12 and 3.13 (3.9 cannot be installed on the GitHub runner) with poppler installed, so the PDF tests really run there. Python 3.10+ is required. Locally the PDF tests are skipped when `pdftotext` is missing.
+CI (`.github/workflows/ci.yml`) runs the same tests plus the shared number-parser suites (`test_numparse`, `test_numparse_diff`, `test_hard`) on Python 3.10, 3.12 and 3.13 (3.9 cannot be installed on the GitHub runner) with poppler installed, so the PDF tests really run there. Python 3.10+ is required. Locally the PDF tests are skipped when `pdftotext` is missing.
 
 ## License
 
