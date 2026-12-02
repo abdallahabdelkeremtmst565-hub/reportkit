@@ -1,4 +1,4 @@
-import io, json, math, os, subprocess, sys, tempfile, unittest, zipfile
+import io, json, math, os, shutil, subprocess, sys, tempfile, unittest, zipfile
 from pathlib import Path
 import reportkit as r; from reportkit import analyse, rows_from_csv
 
@@ -158,7 +158,7 @@ class T(unittest.TestCase):
         ae = r.analyse([["n"], ["1.234,56"], ["2.345.678,9"]], "t", decimal="comma")   # EU locale mode: full groups parse
         self.assertEqual(ae["cols"][0]["kind"], "number"); self.assertEqual(ae["cols"][0]["vals"], [1234.56, 2345678.9])
     def test_hide_name_masks_source_in_html_and_markdown(self):
-        d = tempfile.mkdtemp(); f = os.path.join(d, "secret_client_data.csv")
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, ignore_errors=True); f = os.path.join(d, "secret_client_data.csv")
         Path(f).write_text("a\n1\n2\n")
         out = os.path.join(d, "r.html")
         r.main([f, "-o", out, "--md", "--hide-name"])
@@ -196,6 +196,7 @@ class T(unittest.TestCase):
         try: out = r.tables_from_pdf(b"%PDF-1.4 fake")
         finally: subprocess.Popen, threading.Timer = oldp, oldt
         self.assertIn("partial", out["text"].note)
+        self.assertIn("took longer than", out["text"].note); self.assertIn("was stopped", out["text"].note)   # timeout wording, not a generic partial note (Pally v0.3.24)
     def test_pdf_timeout_real_poppler(self):
         # the real converter, really killed by the timer: no mocks (Pally)
         if not HAVE_PDFTOTEXT: self.skipTest("needs pdftotext")
@@ -206,7 +207,7 @@ class T(unittest.TestCase):
             try: msg = r.tables_from_pdf(data)["text"].note
             except ValueError as e: msg = str(e)
         finally: r.PDF_TIMEOUT = old
-        self.assertIn("was stopped", msg)
+        self.assertIn("was stopped", msg); self.assertIn("took longer than", msg)   # timeout wording (Pally v0.3.24)
         self.assertLess(time.time() - t0, 25)
     def test_pdf_wrapper_child_cannot_hold_pipe(self):
         # a wrapper 'pdftotext' whose child keeps the stdout pipe open: killing only the direct child would block the read forever (cyber). The process-group kill must end both.
@@ -219,7 +220,7 @@ class T(unittest.TestCase):
             try: r.tables_from_pdf(b"%PDF-1.4 fake"); msg = "no error"
             except ValueError as e: msg = str(e)
         finally: os.environ["PATH"] = old_path; r.PDF_TIMEOUT = old_t
-        self.assertIn("was stopped", msg)   # timed out with no output: disclosed, not hung
+        self.assertIn("was stopped", msg); self.assertIn("took longer than", msg)   # timed out with no output: disclosed, not hung
         self.assertLess(time.time() - t0, 20)   # pre-fix this read never returns
     def test_pdf_partial_then_timeout_is_noted(self):
         # cyber's v0.3.23 scenario, pinned: a wrapper prints one line then sleeps - the partial text MUST come back with a visible timeout note.
@@ -231,7 +232,7 @@ class T(unittest.TestCase):
         try: out = r.tables_from_pdf(b"%PDF-1.4 fake")
         finally: os.environ["PATH"] = old_path; r.PDF_TIMEOUT = old_t
         self.assertLess(time.time() - t0, 20)
-        self.assertIn("was stopped", out["text"].note); self.assertIn("partial", out["text"].note)   # never a silent partial
+        self.assertIn("was stopped", out["text"].note); self.assertIn("partial", out["text"].note); self.assertIn("took longer than", out["text"].note)   # never a silent partial
         self.assertIn(["1", "1", "partial first line"], [list(x) for x in out["text"]])
     def test_pdf_startup_errors_are_reported_accurately(self):
         # Pally: every subprocess startup error used to come out as "missing Poppler". Each cause gets its own message.
@@ -256,6 +257,16 @@ class T(unittest.TestCase):
             subprocess.Popen = boom2
             try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
             except ValueError as e: self.assertIn("needs poppler", str(e).lower())
+            def boom_sh(*a, **k): raise FileNotFoundError(2, "no such file", "/bin/sh")
+            subprocess.Popen = boom_sh
+            try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
+            except ValueError as e:
+                self.assertIn("/bin/sh", str(e)); self.assertNotIn("needs poppler", str(e).lower())   # the SHELL is missing: not a Poppler problem (Pally v0.3.24)
+            def boom_sh2(*a, **k): raise PermissionError(13, "denied", "/bin/sh")
+            subprocess.Popen = boom_sh2
+            try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
+            except ValueError as e:
+                self.assertIn("/bin/sh", str(e)); self.assertIn("permission denied", str(e))
             def boom3(*a, **k): raise OSError("weird startup state")
             subprocess.Popen = boom3
             try: r.tables_from_pdf(b"%PDF-1.4 fake"); self.fail("no error")
@@ -364,14 +375,14 @@ def make_big_pdf(pages):
     x = len(out); out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode() + b"".join(f"{o:010d} 00000 n \n".encode() for o in offs)
     return out + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n".encode()
 
-HAVE_PDFTOTEXT = subprocess.run(["which", "pdftotext"], capture_output=True).returncode == 0
+HAVE_PDFTOTEXT = shutil.which("pdftotext") is not None   # a safe lookup, never the external which binary (Pally v0.3.24)
 
 
 def wrapper_dir_or_skip(case, name, body):
     """Write an executable test wrapper into a temp dir and PROVE this environment can run it through the same
     /bin/sh -c 'exec name' path the converter uses (some CI mounts are noexec or sanitize PATH). Skip with a reason
     instead of failing with a misleading converter error when the wrapper cannot run (Pally)."""
-    d = tempfile.mkdtemp()
+    d = tempfile.mkdtemp(); case.addCleanup(shutil.rmtree, d, ignore_errors=True)
     Path(d, name).write_text(body)
     os.chmod(os.path.join(d, name), 0o755)
     Path(d, "rkprobe").write_text("#!/bin/sh\nexit 42\n")
@@ -774,11 +785,44 @@ class PallyV0319(unittest.TestCase):
 
     def test_output_path_failure_is_a_clean_error(self):
         import contextlib
-        src = os.path.join(tempfile.mkdtemp(), "in.csv")
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        src = os.path.join(d, "in.csv")
         Path(src).write_text("a,b\n1,2\n")
         with self.assertRaises(SystemExit) as cm:
             r.main([src, "-o", "/no/such/dir-xyz/report.html"])
         self.assertIn("could not write the report", str(cm.exception.code))   # one concise line, no traceback
         self.assertNotIn("Traceback", str(cm.exception.code))
 
+class PallyV0324(unittest.TestCase):
+    def test_hide_name_default_output_is_neutral(self):
+        # with --hide-name and no -o the default output name must not leak the source name either (cyber, v0.3.24)
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        f = os.path.join(d, "secret_client_data.csv"); Path(f).write_text("a\n1\n2\n")
+        r.main([f, "--hide-name", "--md"])
+        html = os.path.join(d, "report.html"); md = os.path.join(d, "report.md")
+        self.assertTrue(os.path.exists(html)); self.assertTrue(os.path.exists(md))
+        self.assertFalse(os.path.exists(os.path.join(d, "secret_client_data_report.html")))
+        self.assertNotIn("secret_client_data", Path(html).read_text(encoding="utf-8"))
+        self.assertNotIn("secret_client_data", Path(md).read_text(encoding="utf-8"))
+    def test_neutral_default_never_overwrites(self):
+        # cyber v0.3.24: two hidden sources in one dir must not silently overwrite each other's report.html
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        a = os.path.join(d, "first.csv"); b = os.path.join(d, "second.csv")
+        Path(a).write_text("x\n1\n"); Path(b).write_text("y\n2\n")
+        r.main([a, "--hide-name"]); first_html = Path(os.path.join(d, "report.html")).read_text(encoding="utf-8")
+        r.main([b, "--hide-name", "--md"])
+        self.assertEqual(Path(os.path.join(d, "report.html")).read_text(encoding="utf-8"), first_html)   # the first report survives
+        self.assertTrue(os.path.exists(os.path.join(d, "report-2.html"))); self.assertTrue(os.path.exists(os.path.join(d, "report-2.md")))
+        r.main([b, "--hide-name"])
+        self.assertTrue(os.path.exists(os.path.join(d, "report-3.html")))
+        out = os.path.join(d, "explicit.html")
+        r.main([a, "-o", out]); one = Path(out).read_text(encoding="utf-8")
+        r.main([b, "-o", out]); two = Path(out).read_text(encoding="utf-8")
+        self.assertNotEqual(one, two)   # an explicit -o keeps its overwrite behavior
+    def test_default_output_name_unchanged_without_hide_name(self):
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        f = os.path.join(d, "quarterly_sales.csv"); Path(f).write_text("a\n1\n2\n")
+        r.main([f])
+        self.assertTrue(os.path.exists(os.path.join(d, "quarterly_sales_report.html")))   # the derived name stays
+        self.assertFalse(os.path.exists(os.path.join(d, "report.html")))
 if __name__ == "__main__": unittest.main()
