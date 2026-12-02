@@ -142,6 +142,11 @@ class T(unittest.TestCase):
         self.assertEqual(a3["cols"][0]["kind"], "number")
         a4 = r.analyse([["n"], ["1,234"], ["5,678"]], "t", decimal="dot")   # valid thousands groups stay numbers under forced dot
         self.assertEqual(a4["cols"][0]["kind"], "number"); self.assertEqual(a4["cols"][0]["vals"], [1234.0, 5678.0])
+        a5 = r.analyse([["rate"], ["0,001"], ["0,002"]], "t", decimal="dot")   # the "0,001" case: a decimal-comma shape even with a leading zero
+        self.assertEqual(a5["cols"][0]["kind"], "text")
+        self.assertTrue(any("--decimal comma" in n for n in a5["notes"]), a5["notes"])
+        a6 = r.analyse([["rate"], ["0,001"], ["0,002"]], "t", decimal="comma")
+        self.assertEqual(a6["cols"][0]["vals"], [0.001, 0.002])
     def test_malformed_grouping_stays_text_everywhere(self):
         from numparse import num, num_eu
         self.assertIsNone(num("1,2,3")); self.assertIsNone(num_eu("1,2,3"))   # never strip-and-fabricate
@@ -453,6 +458,48 @@ class DecimalCommaLocaleTests(unittest.TestCase):
         a2 = r.analyse(grid("a,b\n1,2,3\n"), "x")   # every row ragged
         self.assertEqual([c["name"] for c in a2["cols"]], ["a", "b", "col_3"])
         self.assertEqual(a2["cols"][2]["vals"], [3])
+class FuzzZipErrors(unittest.TestCase):   # found by fuzz.py (rezip mutator): zip-layer errors escaped convert()
+    def test_docx_cell_without_row_does_not_crash(self):   # fuzz find: <w:tc> outside <w:tr> hit None.append
+        W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w") as z:
+            z.writestr("word/document.xml", f"<w:document {W}><w:body><w:tbl><w:tc><w:p><w:r><w:t>orphan</w:t></w:r></w:p></w:tc><w:tr><w:tc><w:p><w:r><w:t>kept</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>")
+        b.seek(0)
+        t = r.convert("d.docx", b.getvalue())
+        rows = list(next(iter(t.values())))
+        self.assertIn(["kept"], rows); self.assertNotIn(["orphan"], rows)   # the orphan cell is dropped, the real row survives
+
+    @staticmethod
+    def _corrupt_xlsx(kind):
+        """A real xlsx, byte-patched in one zip-header way (no binary fixtures): the zip layer rejects it with
+        NotImplementedError / RuntimeError / zlib.error, and convert must turn that into a clean ValueError."""
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("xl/workbook.xml", "<workbook/>")
+            z.writestr("xl/worksheets/sheet1.xml", "<worksheet>" + "x" * 200 + "</worksheet>")
+        raw = bytearray(b.getvalue())
+        loc = raw.find(b"PK\x03\x04"); cen = raw.find(b"PK\x01\x02")
+        if kind == "method":   # unknown compression method 99 (local + central directory)
+            raw[loc + 8] = 99; raw[cen + 10] = 99
+        elif kind == "encrypted":   # general-purpose bit 0 set (local + central)
+            raw[loc + 6] |= 1; raw[cen + 8] |= 1
+        elif kind == "deflate":   # flip the compressed payload of the first (deflated) member
+            hdr_end = loc + 30 + int.from_bytes(raw[loc + 26:loc + 28], "little") + int.from_bytes(raw[loc + 28:loc + 30], "little")
+            size = int.from_bytes(raw[loc + 18:loc + 22], "little")
+            for i in range(hdr_end, min(hdr_end + size, len(raw))): raw[i] ^= 0xFF
+        return bytes(raw)
+
+    def test_json_scalar_cells_are_text_like_every_loader(self):   # fuzz find: [{"":1}] put an int in the grid
+        g = r.convert("f.json", b'[{"":1}]')["data"]
+        for row in g:
+            for c in row: self.assertIsInstance(c, str, repr(c))
+    def test_hostile_zip_containers_are_clean_value_errors(self):
+        for kind in ("method", "encrypted", "deflate"):
+            with self.assertRaises(ValueError, msg=kind) as cm:
+                r.convert("f.xlsx", self._corrupt_xlsx(kind))
+            self.assertIn("not a supported", str(cm.exception), kind)
+
+
 class HugeValueTests(unittest.TestCase):
     def test_huge_column_does_not_crash(self):
         a = r.analyse(grid("a\n9e307\n9e307\n"), "t")
@@ -598,4 +645,31 @@ class FloatNoiseTyping(unittest.TestCase):
         a = r.analyse(grid("v\n1714.5000000000002\n1714.5\n"), "t")
         self.assertEqual(a["cols"][0]["kind"], "number")   # float-noise shape (decimal point) still tolerated
         self.assertEqual(a["cols"][0]["vals"], [1714.5000000000002, 1714.5])
+class PallyV0318(unittest.TestCase):
+    """Pally v0.3.16 round: committed end-to-end ragged-column proof + exclusive temp writes."""
+
+    def test_ragged_extra_cells_land_in_the_report_end_to_end(self):
+        import tempfile, os, contextlib, io
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "in.csv"); out = os.path.join(td, "out.html")
+            open(src, "w").write("a,b\n1,2\n3,4,zzragged\n5,6,zzragged2\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                r.main([src, "-o", out])
+            page = open(out, encoding="utf-8").read()
+            self.assertIn("col_3", page)          # the widened column is profiled under its generated name
+            self.assertIn("zzragged", page)       # the extra cells' values survive into the report
+            self.assertIn("widened", page)        # and the report says what happened
+
+    def test_report_write_uses_exclusive_random_temp(self):
+        import tempfile, os, contextlib, io
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "in.csv"); out = os.path.join(td, "out.html")
+            open(src, "w").write("a,b\n1,2\n")
+            os.symlink(src, out + ".tmp")   # the OLD predictable temp path: writing through it would clobber the input
+            with contextlib.redirect_stdout(io.StringIO()):
+                r.main([src, "-o", out])
+            self.assertEqual(open(src).read(), "a,b\n1,2\n")   # input intact
+            self.assertEqual([f for f in os.listdir(td) if f.startswith(".reportkit-")], [])   # temp cleaned up
+            self.assertTrue(os.path.exists(out))
+
 if __name__ == "__main__": unittest.main()
