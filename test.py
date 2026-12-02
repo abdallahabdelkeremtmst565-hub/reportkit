@@ -122,6 +122,45 @@ class T(unittest.TestCase):
         z.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>' + big + '</t></is></c></row></sheetData></worksheet>')
         z.close()
         self.assertIn("shortened", r.convert("c.xlsx", b.getvalue())["S"].note)
+    def test_xlsx_cell_beyond_column_cap_warns_not_errors(self):
+        b = io.BytesIO(); z = zipfile.ZipFile(b, "w", zipfile.ZIP_STORED)
+        z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>keep</t></is></c><c r="ZZZ1" t="inlineStr"><is><t>far</t></is></c></row></sheetData></worksheet>')
+        z.close()
+        g = r.convert("wide.xlsx", b.getvalue())["S"]   # no exception: the far cell is skipped with a note
+        self.assertEqual(g[0][0], "keep")
+        self.assertIn("1,000 columns", g.note); self.assertIn("ZZZ1", g.note)
+        self.assertFalse(any("far" == c for row in g for c in row))
+    def test_forced_dot_refuses_decimal_comma_shapes(self):
+        a = r.analyse([["price"], ["1,25"], ["2,50"]], "t", decimal="dot")
+        self.assertEqual(a["cols"][0]["kind"], "text")   # not silently re-read as 1.25 / 2.50 under a forced dot locale
+        self.assertTrue(any("--decimal comma" in n and "decimal-comma" in n for n in a["notes"]), a["notes"])
+        a2 = r.analyse([["price"], ["1,25"], ["2,50"]], "t", decimal="comma")
+        self.assertEqual(a2["cols"][0]["kind"], "number"); self.assertEqual(a2["cols"][0]["vals"], [1.25, 2.5])
+        a3 = r.analyse([["price"], ["1,25"], ["2,50"]], "t")   # auto still reads the decimal comma, with a note
+        self.assertEqual(a3["cols"][0]["kind"], "number")
+        a4 = r.analyse([["n"], ["1,234"], ["5,678"]], "t", decimal="dot")   # valid thousands groups stay numbers under forced dot
+        self.assertEqual(a4["cols"][0]["kind"], "number"); self.assertEqual(a4["cols"][0]["vals"], [1234.0, 5678.0])
+    def test_malformed_grouping_stays_text_everywhere(self):
+        from numparse import num, num_eu
+        self.assertIsNone(num("1,2,3")); self.assertIsNone(num_eu("1,2,3"))   # never strip-and-fabricate
+        self.assertIsNone(num("1.2.3,4")); self.assertIsNone(num("12,34,567"))
+        a = r.analyse([["n"], ["1,2,3"], ["4,5,6"]], "t")
+        self.assertEqual(a["cols"][0]["kind"], "text")
+        self.assertTrue(any("commas that fit no known number pattern" in n for n in a["notes"]), a["notes"])
+        ae = r.analyse([["n"], ["1.234,56"], ["2.345.678,9"]], "t", decimal="comma")   # EU locale mode: full groups parse
+        self.assertEqual(ae["cols"][0]["kind"], "number"); self.assertEqual(ae["cols"][0]["vals"], [1234.56, 2345678.9])
+    def test_hide_name_masks_source_in_html_and_markdown(self):
+        d = tempfile.mkdtemp(); f = os.path.join(d, "secret_client_data.csv")
+        open(f, "w").write("a\n1\n2\n")
+        out = os.path.join(d, "r.html")
+        r.main([f, "-o", out, "--md", "--hide-name"])
+        page = open(out, encoding="utf-8").read(); mdt = open(os.path.splitext(out)[0] + ".md", encoding="utf-8").read()
+        self.assertNotIn("secret_client_data", page); self.assertIn("(source name hidden)", page)
+        self.assertNotIn("secret_client_data", mdt)
+        r.main([f, "-o", out, "--hide-name"]); self.assertNotIn("secret_client_data", open(out, encoding="utf-8").read())
+        r.main([f, "-o", out]); self.assertIn("secret_client_data.csv", open(out, encoding="utf-8").read())   # default keeps the name
     def test_json_clip_is_noted(self):
         import json as J
         self.assertIn("shortened", r.convert("c.json", J.dumps([{"a": "z" * 6000}]).encode())["data"].note)
@@ -173,8 +212,9 @@ class T(unittest.TestCase):
         a = r.analyse(grid("v\n1,234\n2,345\n"), "t")   # auto decides dot: all groups are 3 digits
         self.assertEqual(a["cols"][0]["kind"], "number")
         self.assertTrue(any("read as thousands" in n for n in a["notes"]))
-        a = r.analyse(grid("v\n1,25\n2,75\n"), "t", "dot")
-        self.assertTrue(any("not valid thousands groups" in n for n in a["notes"]))
+        a = r.analyse(grid("v\n1,25\n2,75\n"), "t", "dot")   # a FORCED dot locale is strict: 1,25 is refused, kept as text
+        self.assertEqual(a["cols"][0]["kind"], "text")
+        self.assertTrue(any("--decimal comma" in n for n in a["notes"]), a["notes"])
         a = r.analyse(grid("v\n1,234\n2,345\n"), "t", "comma")
         self.assertTrue(any("decimal mark" in n and "1,234" in n for n in a["notes"]))
     def test_underflow_values_warn(self):
@@ -401,10 +441,18 @@ class DecimalCommaLocaleTests(unittest.TestCase):
     def test_ambiguous_value_follows_the_column(self):
         a = r.analyse(grid("a;x\n1;0,001\n2;1,25\n"), "t")
         self.assertEqual(a["cols"][1]["vals"], [0.001, 1.25])
-    def test_extra_cells_warned_and_dropped(self):
-        a = r.analyse(grid("a\n1\n2,99\n"), "x")
-        self.assertTrue(any("more cells than the header" in n for n in a["notes"]))
-        self.assertEqual(a["cols"][0]["vals"], [1, 2])
+    def test_extra_cells_widened_never_dropped(self):
+        a = r.analyse(grid("a\n1\n2\n3,99\n"), "x")   # 3,99 parses as a number on its own column: proves the extra cell survived
+        self.assertTrue(any("more cells than the header" in n and "widened" in n for n in a["notes"]), a["notes"])
+        self.assertFalse(any("dropped" in n for n in a["notes"]))
+        self.assertEqual([c["name"] for c in a["cols"]], ["a", "col_2"])
+        self.assertEqual(a["cols"][0]["vals"], [1, 2, 3])
+        self.assertEqual(a["cols"][1]["vals"], [99])   # the extra cell is data: kept, profiled, rendered
+        self.assertEqual(a["cols"][1]["missing"], 2)
+        out = r.render(a, "x"); self.assertIn("col_2", out)
+        a2 = r.analyse(grid("a,b\n1,2,3\n"), "x")   # every row ragged
+        self.assertEqual([c["name"] for c in a2["cols"]], ["a", "b", "col_3"])
+        self.assertEqual(a2["cols"][2]["vals"], [3])
 class HugeValueTests(unittest.TestCase):
     def test_huge_column_does_not_crash(self):
         a = r.analyse(grid("a\n9e307\n9e307\n"), "t")
