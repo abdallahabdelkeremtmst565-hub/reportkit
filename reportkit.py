@@ -2,10 +2,10 @@
 """ReportKit: turn a data file (CSV, Excel, Word tables, JSON, PDF text) into one self-contained,
 printable HTML report with data-quality checks, charts and plain-English findings.
 Zero third-party dependencies (Python 3.10+). Ideas credited in NOTICE.md."""
-import base64, calendar, csv, decimal, hashlib, io, json, math, os, re, statistics, subprocess, sys, zipfile, html, argparse, datetime
+import base64, calendar, csv, decimal, hashlib, io, json, math, os, re, statistics, subprocess, sys, tempfile, zipfile, zlib, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.16"
+__version__ = "0.3.18"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -263,7 +263,8 @@ def tables_from_docx(data):
             if st["plen"] < MAX_CELL_CHARS: st["pbuf"].append(d); st["plen"] += len(d)
     def end(n):
         if n == "tc" and st["depth"] == 1 and st["cell"] is not None:
-            st["row"].append("".join(st["cell"])[:MAX_CELL_CHARS]); st["cell"] = None
+            if st["row"] is not None: st["row"].append("".join(st["cell"])[:MAX_CELL_CHARS])   # a <tc> with no <tr> is dropped, not crashed on (fuzz find)
+            st["cell"] = None
         elif n == "tr" and st["depth"] == 1 and st["row"] is not None:
             if st["row"]:
                 st["seen"] += 1; st["width"] = max(st["width"], len(st["row"]))
@@ -350,7 +351,8 @@ def tables_from_json(data):
         nonlocal clipped
         if isinstance(v, (dict, list)): v = json.dumps(v)
         if v is None: return ""
-        if isinstance(v, str) and len(v) > MAX_CELL_CHARS: clipped = True; return v[:MAX_CELL_CHARS]
+        if not isinstance(v, str): return str(v)   # every loader yields text cells; JSON scalars are no exception (fuzz find: [{"":1}] put an int in the grid)
+        if len(v) > MAX_CELL_CHARS: clipped = True; return v[:MAX_CELL_CHARS]
         return v
     rows = [[cell(r.get(k)) for k in keys] if isinstance(r, dict) else [""] * len(keys) for r in obj[:MAX_ROW_LOAD + 1]]
     extra = f"Only the first {MAX_COLS} distinct keys were kept." if more_keys else ""
@@ -362,8 +364,10 @@ def convert(filename, data):
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     ext = os.path.splitext(filename.lower())[1]
     if ext in (".csv", ".tsv", ".txt"): return {"": rows_from_csv(data)}
-    if ext == ".xlsx": return tables_from_xlsx(data)
-    if ext == ".docx": return tables_from_docx(data)
+    if ext in (".xlsx", ".docx"):
+        try: return tables_from_xlsx(data) if ext == ".xlsx" else tables_from_docx(data)
+        except (NotImplementedError, RuntimeError, zlib.error) as e:   # zipfile/zlib reject a hostile container with these, not BadZipFile
+            raise ValueError("not a supported %s file: %s" % (ext, str(e)[:120])) from None
     if ext == ".pdf": return tables_from_pdf(data)
     if ext == ".json": return tables_from_json(data)
     raise ValueError("Unsupported file type: " + (ext or "none"))
@@ -719,9 +723,14 @@ def main(argv=None):
     except (ValueError, OSError, KeyError, IndexError, StopIteration, csv.Error, zipfile.BadZipFile, RecursionError, MemoryError, json.JSONDecodeError, ET.ParseError, OverflowError) as e:
         sys.exit(f"could not read this file: {str(e)[:150] or type(e).__name__}")
     def atomic(path, text):
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f: f.write(text)
-        os.replace(tmp, path)   # a crash mid-write never leaves a half-written report
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".reportkit-", suffix=".tmp")   # exclusive, random: no predictable path for a symlink attack
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f: f.write(text)
+            os.replace(tmp, path)   # a crash mid-write never leaves a half-written report
+        except BaseException:
+            try: os.unlink(tmp)
+            except OSError: pass
+            raise
         print("wrote", path)
     atomic(out, page)
     if mdtext: atomic(os.path.splitext(out)[0] + ".md", mdtext)
