@@ -5,7 +5,7 @@ Zero third-party dependencies (Python 3.10+). Ideas credited in NOTICE.md."""
 import base64, calendar, csv, decimal, hashlib, io, json, math, os, re, statistics, subprocess, sys, tempfile, zipfile, zlib, html, argparse, datetime
 import xml.etree.ElementTree as ET
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.18"
+__version__ = "0.3.19"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -41,10 +41,12 @@ def rows_from_csv(data):
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     text = data.decode("utf-8-sig", "replace")
     text = text.replace("\r\n", "\n").replace("\r", "\n")   # lone-\r and mixed endings: csv.reader only handles \n
+    if "\x00" in text: raise ValueError("could not read CSV: NUL bytes - this looks like a binary file, not CSV")   # 3.13's csv accepts NUL, 3.10 rejects it: one contract on every version
     try: dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error: dialect = csv.excel
     if dialect.delimiter == ",":
-        peek = [r for r in csv.reader(io.StringIO(text[:4096]), dialect) if any(c.strip() for c in r)][:50]
+        try: peek = [r for r in csv.reader(io.StringIO(text[:4096]), dialect) if any(c.strip() for c in r)][:50]
+        except csv.Error as e: raise ValueError("could not read CSV: " + str(e)[:100])   # NUL bytes and friends fail here, before the main loop
         if len(peek) > 1 and len(peek[0]) == 1 and all(len(r) == 2 and re.fullmatch(r"[+-]?[\d.]+", r[0].strip()) and re.fullmatch(r"[+-]?\d+", r[1].strip()) for r in peek[1:]):
             dialect = csv.excel(); dialect.delimiter = ";"   # the comma is a decimal mark (rate / 0,001 / 0,002), not a delimiter
     old = csv.field_size_limit(MAX_INPUT)   # a field can be as big as the file; the 5,000-char clip shortens it
@@ -68,8 +70,8 @@ def rows_from_csv(data):
     return out
 
 def safe_zip(data):
-    z = zipfile.ZipFile(io.BytesIO(data))
-    infos = z.infolist()
+    try: z = zipfile.ZipFile(io.BytesIO(data)); infos = z.infolist()
+    except zipfile.BadZipFile as e: raise ValueError("bad zip file: " + str(e)[:100])   # same clean contract as every other reader error
     if len(infos) > 5000: raise ValueError("archive has too many parts")
     if sum(i.file_size for i in infos) > 200 * 1024 * 1024 or any(i.file_size > PART_CAP for i in infos): raise ValueError("archive part is too large (limit 50 MB per part)")
     if any(i.file_size > 1024 * 1024 and i.file_size > 100 * max(i.compress_size, 1) for i in infos): raise ValueError("archive looks like a zip bomb (over 100:1 compression)")
@@ -366,7 +368,7 @@ def convert(filename, data):
     if ext in (".csv", ".tsv", ".txt"): return {"": rows_from_csv(data)}
     if ext in (".xlsx", ".docx"):
         try: return tables_from_xlsx(data) if ext == ".xlsx" else tables_from_docx(data)
-        except (NotImplementedError, RuntimeError, zlib.error) as e:   # zipfile/zlib reject a hostile container with these, not BadZipFile
+        except (NotImplementedError, RuntimeError, OSError, zlib.error, zipfile.BadZipFile) as e:   # zipfile/zlib reject a hostile container with these; BadZipFile escapes part OPEN (name/CRC mismatch), OSError escapes the decompressor mid-part ("Invalid data stream")
             raise ValueError("not a supported %s file: %s" % (ext, str(e)[:120])) from None
     if ext == ".pdf": return tables_from_pdf(data)
     if ext == ".json": return tables_from_json(data)
@@ -732,6 +734,9 @@ def main(argv=None):
             except OSError: pass
             raise
         print("wrote", path)
-    atomic(out, page)
-    if mdtext: atomic(os.path.splitext(out)[0] + ".md", mdtext)
+    try:
+        atomic(out, page)
+        if mdtext: atomic(os.path.splitext(out)[0] + ".md", mdtext)
+    except OSError as e:
+        sys.exit(f"could not write the report: {e.strerror or str(e)[:120]} ({getattr(e, 'filename', None) or out})")   # missing dir, read-only location: one line, no traceback
 if __name__ == "__main__": main()
