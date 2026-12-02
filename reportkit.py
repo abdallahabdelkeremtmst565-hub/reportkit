@@ -6,7 +6,7 @@ import base64, calendar, csv, decimal, hashlib, io, json, math, os, re, statisti
 import xml.etree.ElementTree as ET
 import signal
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.22"
+__version__ = "0.3.23"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -314,7 +314,9 @@ def tables_from_pdf(data):
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     import threading
     try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **({"start_new_session": True} if os.name == "posix" else {}))   # memory and CPU of the converter are bounded
-    except OSError: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
+    except FileNotFoundError: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # the exec never happened
+    except PermissionError: raise ValueError("could not start pdftotext: permission denied. Poppler may be installed but not executable - check permissions and PATH.")   # NOT a missing Poppler (Pally)
+    except OSError as e: raise ValueError("could not start pdftotext: " + (str(e)[:100] or type(e).__name__))   # report the real startup cause, never a blanket missing-Poppler
     timed_out = []
     timer = threading.Timer(PDF_TIMEOUT, lambda: (timed_out.append(1), _kill_tree(p))); timer.start()
     def feed():
@@ -328,7 +330,8 @@ def tables_from_pdf(data):
     if cut: _kill_tree(p)
     p.stdout.close()   # the pipe outlives the read without this: gc would close it with a ResourceWarning
     p.wait(); timer.cancel()
-    if p.returncode == 127: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
+    if p.returncode == 127: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")   # 127: the shell could not find the command
+    if p.returncode == 126: raise ValueError("pdftotext was found but could not be executed (permission denied). Check the execute bit and your PATH.")   # 126: found, not executable
     if p.returncode not in (0, None) and not cut and not raw:
         if timed_out: raise ValueError(f"pdftotext took longer than {PDF_TIMEOUT} s and was stopped before producing any text.")
         raise ValueError("could not read this PDF (is it encrypted or damaged?)")
@@ -728,7 +731,8 @@ def main(argv=None):
         tables = convert(os.path.basename(a.file), raw)
         if a.sheet and a.sheet not in tables: sys.exit("sheet not found. Available: " + ", ".join(k or "(default)" for k in tables))
         key = a.sheet if a.sheet else next(iter(tables))
-        title = a.title or os.path.splitext(os.path.basename(a.file))[0].replace("_", " ").title() + " report"
+        title = a.title or ("Data report" if a.hide_name   # a neutral default: the derived title is the file name transformed, and it lands in the <title> metadata, the H1 and the Markdown (Pally)
+                            else os.path.splitext(os.path.basename(a.file))[0].replace("_", " ").title() + " report")
         res = analyse(tables[key], os.path.basename(a.file) + (f" / {key}" if key else ""), decimal=None if a.decimal == "auto" else a.decimal)
         if a.hide_name: res["name"] = "(source name hidden)"
         if a.date or a.measure or a.agg:
