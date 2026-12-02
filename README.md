@@ -2,7 +2,7 @@
 
 Give it a data file, get one self-contained HTML report you can open, print to PDF or email. It checks data quality, draws the charts, and writes the findings in plain English. Two Python files (`reportkit.py` + the shared `numparse.py` number parser), no pip install, nothing leaves your machine. Headers in any alphabet are kept as written, and a first row that looks like data (a summary tab such as `Total,5000`) is kept as data under generated column names, with a note in the report.
 
-![Report, light](docs/01-report-light.png)
+![Report, light](docs/01-report-light.svg)
 
 ```
 python3 reportkit.py sample/marketing.csv            # writes sample/marketing_report.html
@@ -23,9 +23,9 @@ Inputs: `.csv .tsv .xlsx .docx` (tables) `.json` (list of objects) `.pdf` (text 
 
 | Dark | Mobile |
 |---|---|
-| ![](docs/02-report-dark.png) | ![](docs/03-report-mobile.png) |
+| ![](docs/02-report-dark.svg) | ![](docs/03-report-mobile.svg) |
 
-A real printed PDF of the sample report is in `docs/marketing_report.pdf`. The sample data is synthetic.
+The sample data is synthetic.
 
 ## Safety
 
@@ -53,7 +53,7 @@ The report embeds the source file name and the data itself (it is a self-contain
 python3 test.py     # the full suite: large input, spreadsheet, PDF (generated in the test, incl. a real pdftotext timeout), partial months, every truncation warning, byte caps
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same tests plus the shared number-parser suites (`test_numparse`, `test_numparse_diff`, `test_hard`) on Python 3.10, 3.12 and 3.13 (3.9 cannot be installed on the GitHub runner) with poppler installed, so the PDF tests really run there. Python 3.10+ is required. Locally the PDF tests are skipped when `pdftotext` is missing. `fuzz_targets.py` (with the vendored `fuzz.py`) is a coverage-guided fuzz harness for the readers; it is a development tool, not part of the reviewed CI suite.
+CI (`.github/workflows/ci.yml`) runs the same tests plus the shared number-parser suites (`test_numparse`, `test_numparse_diff`, `test_hard`) on Python 3.10, 3.12 and 3.13 (3.9 cannot be installed on the GitHub runner) with poppler installed, so the PDF tests really run there. Python 3.10+ is required. Locally the PDF tests are skipped when `pdftotext` is missing. `fuzz_targets.py` (with the vendored `fuzz.py`) is a coverage-guided fuzz harness for the readers. CI runs a short bounded pass with a fixed seed (15 seconds per target); longer campaigns stay a local development tool (`python3 fuzz_targets.py --seconds 60`).
 
 ## License
 
