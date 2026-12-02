@@ -40,7 +40,7 @@ ts,session_id,event,path,referrer,value
 Example:
 ```csv
 severity,code,message,page,fix
-high,SESSION_NO_TIMEOUT,Sessions never expire, so a stolen cookie works forever.,/login,"Set an idle timeout, e.g. 30 minutes."
+high,SESSION_NO_TIMEOUT,"Sessions never expire, so a stolen cookie works forever.",/login,"Set an idle timeout, e.g. 30 minutes."
 low,MISSING_LANG,The html element has no lang attribute.,/,"Add lang=""en"" to the html element."
 ```
 
