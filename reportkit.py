@@ -4,8 +4,9 @@ printable HTML report with data-quality checks, charts and plain-English finding
 Zero third-party dependencies (Python 3.10+). Ideas credited in NOTICE.md."""
 import base64, calendar, csv, decimal, hashlib, io, json, math, os, re, statistics, subprocess, sys, tempfile, zipfile, zlib, html, argparse, datetime
 import xml.etree.ElementTree as ET
+import signal
 MAX_COLS, MAX_SHEETS = 1000, 50
-__version__ = "0.3.20"
+__version__ = "0.3.22"
 
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
 MAX_INPUT = 50 * 1024 * 1024          # bytes accepted for any single input file
@@ -79,7 +80,8 @@ def safe_zip(data):
 
 def _no_dtd(*a): raise ValueError("XML with DTD/entities is not allowed")
 def _read_part(z, name, cap=PART_CAP):
-    try: raw = z.open(name).read(cap + 1)
+    try:
+        with z.open(name) as f: raw = f.read(cap + 1)
     except KeyError: raise ValueError(f"file is missing the part {name}")
     if len(raw) > cap: raise ValueError("part too large")
     return raw
@@ -114,6 +116,7 @@ def stream_xml(z, name, start, end, chars):
         p.Parse(b"", True)
     except _Stop: pass
     except expat.ExpatError as e: raise ValueError("bad XML: " + str(e)[:100])
+    finally: f.close()
 
 def _col_index(ref):
     m = re.match(r"([A-Z]{1,3})\d*$", ref or "")
@@ -294,14 +297,26 @@ def tables_from_docx(data):
     out["text"] = capped([["line", "text"]] + [[str(i), p] for i, p in enumerate(st["paras"], 1)], extra=" ".join(extra))
     return out
 
+
+def _kill_tree(p):
+    """Kill the converter and its whole process group. A wrapper 'pdftotext' script can leave a child holding the stdout pipe: killing only the direct child then leaves p.stdout.read blocked forever (cyber). POSIX kills the group; other platforms fall back to killing the direct child."""
+    if os.name == "posix":
+        try:
+            sig = getattr(signal, "SIGKILL", None)
+            if sig is not None:
+                os.killpg(os.getpgid(p.pid), sig); return
+        except Exception: pass   # already exited, no .pid (a mock), or not permitted: fall through to the plain kill
+    try: p.kill()
+    except Exception: pass
+
 def tables_from_pdf(data):
     """Read text with poppler's pdftotext (must be installed). Output is capped while it is being read."""
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     import threading
-    try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)   # memory and CPU of the converter are bounded
+    try: p = subprocess.Popen(["/bin/sh", "-c", "ulimit -v 1048576 2>/dev/null; ulimit -t 25 2>/dev/null; exec pdftotext -layout - -"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **({"start_new_session": True} if os.name == "posix" else {}))   # memory and CPU of the converter are bounded
     except OSError: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
     timed_out = []
-    timer = threading.Timer(PDF_TIMEOUT, lambda: (timed_out.append(1), p.kill())); timer.start()
+    timer = threading.Timer(PDF_TIMEOUT, lambda: (timed_out.append(1), _kill_tree(p))); timer.start()
     def feed():
         try: p.stdin.write(data)
         except (BrokenPipeError, OSError): pass
@@ -310,7 +325,8 @@ def tables_from_pdf(data):
             except OSError: pass
     feeder = threading.Thread(target=feed, daemon=True); feeder.start()
     raw = p.stdout.read(MAX_PDF_BYTES + 1); cut = len(raw) > MAX_PDF_BYTES
-    if cut: p.kill()
+    if cut: _kill_tree(p)
+    p.stdout.close()   # the pipe outlives the read without this: gc would close it with a ResourceWarning
     p.wait(); timer.cancel()
     if p.returncode == 127: raise ValueError("PDF import needs poppler's 'pdftotext' on your PATH (apt install poppler-utils / brew install poppler)")
     if p.returncode not in (0, None) and not cut and not raw:
