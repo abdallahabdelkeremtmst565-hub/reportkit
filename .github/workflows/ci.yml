@@ -4,6 +4,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.10", "3.12", "3.13"]
     steps:
@@ -15,7 +16,7 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y poppler-utils
           pip install openpyxl
-      - name: Run all tests (large input, spreadsheet, PDF, hostile input, partial months)
-        run: python -m unittest -v test
+      - name: Run all tests (large input, spreadsheet, PDF, hostile input, partial months, shared number parser suites)
+        run: python -m unittest -v test test_numparse test_numparse_diff test_hard
       - name: Make a report from the sample file
         run: python reportkit.py sample/marketing.csv -o /tmp/r.html --md && test -s /tmp/r.html
