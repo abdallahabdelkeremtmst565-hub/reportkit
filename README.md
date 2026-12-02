@@ -1,8 +1,8 @@
 # ReportKit
 
-Give it a data file, get one self-contained HTML report you can open, print to PDF or email. It checks data quality, draws the charts, and writes the findings in plain English. One Python file, no pip install, nothing leaves your machine. Headers in any alphabet are kept as written, and a first row that looks like data (a summary tab such as `Total,5000`) is kept as data under generated column names, with a note in the report.
+Give it a data file, get one self-contained HTML report you can open, print to PDF or email. It checks data quality, draws the charts, and writes the findings in plain English. Two Python files (`reportkit.py` + the shared `numparse.py` number parser), no pip install, nothing leaves your machine. Headers in any alphabet are kept as written, and a first row that looks like data (a summary tab such as `Total,5000`) is kept as data under generated column names, with a note in the report.
 
-![Report, light](docs/01-report-light.svg)
+![Report, light](docs/01-report-light.png)
 
 ```
 python3 reportkit.py sample/marketing.csv            # writes sample/marketing_report.html
@@ -23,8 +23,9 @@ Inputs: `.csv .tsv .xlsx .docx` (tables) `.json` (list of objects) `.pdf` (text 
 
 | Dark | Mobile |
 |---|---|
-| ![](docs/02-report-dark.svg) | ![](docs/03-report-mobile.svg) |
+| ![](docs/02-report-dark.png) | ![](docs/03-report-mobile.png) |
 
+A real printed PDF of the sample report is in `docs/marketing_report.pdf`. The sample data is synthetic.
 
 ## Safety
 
@@ -38,7 +39,7 @@ Every cut is reported in a yellow box at the top of the report (and nothing is c
 
 Ragged CSV rows (more cells than the header) are never dropped: the report widens to the widest row, names the new columns `col_*`, and says so. A spreadsheet cell past column 1,000 is skipped with a note, never an error.
 
-The report embeds the source file name and the data itself (it is a self-contained HTML file). Pass `--hide-name` to keep the file name out of the report; the data is the report, so share it only where the data may go. A forced `--decimal dot` is strict: decimal-comma shapes like `1,25` stay text with a note instead of being re-read as `1.25` (auto mode still reads them, also with a note).
+The report embeds the source file name and the data itself (it is a self-contained HTML file). Pass `--hide-name` to keep the file name out of the report; the data is the report, so share it only where the data may go. A forced `--decimal dot` is strict: decimal-comma shapes like `1,25` stay text with a note instead of being re-read as `1.25` (auto mode still reads them, also with a note). The contract: the strictness is ReportKit's own, layered on top of the shared parser - `numparse.py` stays byte-identical across DataLens, ReportKit and DiffSheet and keeps its locale-auto behavior; only a forced `--decimal dot` in ReportKit refuses decimal-comma shapes (`1,25`, `0,001`).
 
 ## Limits
 
